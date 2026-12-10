@@ -1021,19 +1021,11 @@ public static class IlGenerator
         if (owner is null || owner is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext)
             return null;
 
-        // Generic instances carry no field offsets in metadata, so the layout pass computes them
-        if (owner is GenericInstanceTypeAnalysisContext genericInstance)
-            return GenericInstanceFieldLayout.FindFieldAtOffset(genericInstance.GenericType, addend) is { } genericField
-                ? [genericField]
-                : null;
+        if (GetFieldOffsets(owner) is not { Count: > 0 } offsets)
+            return null;
 
-        foreach (var field in EnumerateInstanceFields(owner))
+        foreach (var (field, offset) in offsets)
         {
-            var offset = field.Offset;
-
-            if (offset < 0)
-                continue;
-
             if (offset == addend)
                 return [field];
 
@@ -1052,12 +1044,25 @@ public static class IlGenerator
         return null;
     }
 
-    private static IEnumerable<FieldAnalysisContext> EnumerateInstanceFields(TypeAnalysisContext type)
+    /// <summary>
+    /// Instance field offsets of a type. Plain types carry them in metadata, base chain included. Generic
+    /// types - instantiated or open - carry zeros, so their layout is computed from the field types.
+    /// </summary>
+    private static IReadOnlyList<(FieldAnalysisContext Field, long Offset)>? GetFieldOffsets(TypeAnalysisContext owner)
     {
-        for (var current = type; current != null; current = current.BaseType)
+        if (owner.IsGenericInstance || owner.GenericParameters.Count > 0)
+            return GenericInstanceFieldLayout.GetLayout(owner is GenericInstanceTypeAnalysisContext instance
+                ? instance.GenericType
+                : owner);
+
+        var offsets = new List<(FieldAnalysisContext, long)>();
+
+        for (var current = owner; current != null; current = current.BaseType)
             foreach (var field in current.Fields)
-                if (!field.IsStatic)
-                    yield return field;
+                if (!field.IsStatic && field.Offset >= 0)
+                    offsets.Add((field, field.Offset));
+
+        return offsets;
     }
 
     /// <summary>
@@ -1076,7 +1081,10 @@ public static class IlGenerator
         if (!target.IsValueType || target.IsEnumType || demanded == target)
             return false;
 
-        if (target.Fields.FirstOrDefault(f => !f.IsStatic && f.Offset == 0) is not { } candidate || candidate.FieldType != demanded)
+        if (GetFieldOffsets(target) is not { Count: > 0 } offsets)
+            return false;
+
+        if (offsets.FirstOrDefault(pair => pair.Offset == 0).Field is not { } candidate || candidate.FieldType != demanded)
             return false;
 
         field = candidate;

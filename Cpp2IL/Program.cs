@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Runtime;
 using CommandLine;
 using Cpp2IL.Core;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Api;
 using Cpp2IL.Core.Logging;
 using Cpp2IL.Core.Utils;
@@ -560,6 +561,16 @@ internal static class Program
 
         result.LowMemoryMode = options.LowMemoryMode;
 
+        result.IlRecoveryMaxMethodSizeBytes = options.IlRecoveryMaxMethodSize;
+        result.IlRecoveryMaxBlockVisitCount = options.IlRecoveryMaxBlockVisit;
+        result.IlRecoveryRetypeLocals = !options.IlRecoveryNoLocalRetype;
+        result.IlRecoveryDereferencePointerLoads = !options.IlRecoveryNoPointerDeref;
+        result.IlRecoveryComputeMaxStack = !options.IlRecoveryNoMaxStack;
+        result.IlRecoveryRetypeToValueTypes = options.IlRecoveryRetypeValueTypes;
+        result.IlRecoveryPlaceholderConversions = !options.IlRecoveryNoPlaceholderConversions;
+        result.IlRecoveryStructOwnerAddresses = !options.IlRecoveryNoStructOwnerAddresses;
+        ApplyIlRecoveryOptions(result);
+
         // if(string.IsNullOrEmpty(options.OutputFormatId))      // throw new SoftException("No output format specified, so nothing to do!");
 
         if (options.OutputFormatIds.Any() == true)
@@ -598,6 +609,20 @@ internal static class Program
         }
 
         return result;
+    }
+
+    private static void ApplyIlRecoveryOptions(Cpp2IlRuntimeArgs args)
+    {
+        IlRecoveryOptions.MaxMethodSizeBytes = args.IlRecoveryMaxMethodSizeBytes;
+        IlRecoveryOptions.MaxBlockVisitCount = args.IlRecoveryMaxBlockVisitCount;
+        IlRecoveryOptions.RetypeLocalsFromUseSites = args.IlRecoveryRetypeLocals;
+        IlRecoveryOptions.DereferencePointerLoads = args.IlRecoveryDereferencePointerLoads;
+        IlRecoveryOptions.ComputeMaxStack = args.IlRecoveryComputeMaxStack;
+        IlRecoveryOptions.RetypeToValueTypes = args.IlRecoveryRetypeToValueTypes;
+        IlRecoveryOptions.InsertPlaceholderConversions = args.IlRecoveryPlaceholderConversions;
+        IlRecoveryOptions.StructOwnerAddresses = args.IlRecoveryStructOwnerAddresses;
+
+        Logger.VerboseNewline($"il_recovery tuning: maxMethodSize={IlRecoveryOptions.MaxMethodSizeBytes}, maxBlockVisit={IlRecoveryOptions.MaxBlockVisitCount}, retypeLocals={IlRecoveryOptions.RetypeLocalsFromUseSites}, retypeToValueTypes={IlRecoveryOptions.RetypeToValueTypes}, placeholderConversions={IlRecoveryOptions.InsertPlaceholderConversions}, structOwnerAddresses={IlRecoveryOptions.StructOwnerAddresses}, pointerDeref={IlRecoveryOptions.DereferencePointerLoads}, computeMaxStack={IlRecoveryOptions.ComputeMaxStack}", "Program");
     }
 
     public static int Main(string[] args)

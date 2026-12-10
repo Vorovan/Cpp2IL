@@ -59,6 +59,32 @@ public class CommandLineArgs
     [Option("wasm-framework-file", HelpText = "Path to the wasm *.framework.js file. Only needed if your binary is a WASM file. If provided, it can be used to remap obfuscated dynCall function names in order to correct method pointers.")]
     public string? WasmFrameworkFilePath { get; set; }
 
+    //dll_il_recovery tuning
+
+    [Option("ilr-max-method-size", HelpText = "il_recovery: largest method body (bytes) to analyze. -1 disables the cap. Default 500000, upstream was 30000.")]
+    public int IlRecoveryMaxMethodSize { get; set; } = 500_000;
+
+    [Option("ilr-max-block-visit", HelpText = "il_recovery: stack-analyzer give-up threshold in blocks visited. -1 disables the cap. Default 5000000, upstream was 500000.")]
+    public int IlRecoveryMaxBlockVisit { get; set; } = 5_000_000;
+
+    [Option("ilr-no-local-retype", HelpText = "il_recovery: do not retype int/pointer-typed locals to the type their use sites demand.")]
+    public bool IlRecoveryNoLocalRetype { get; set; }
+
+    [Option("ilr-no-pointer-deref", HelpText = "il_recovery: do not emit ldind.ref / ldobj for loads through int/pointer-typed locals.")]
+    public bool IlRecoveryNoPointerDeref { get; set; }
+
+    [Option("ilr-no-maxstack", HelpText = "il_recovery: skip MaxStack computation, i.e. keep the upstream 0 that decompilers read as a zero-depth stack.")]
+    public bool IlRecoveryNoMaxStack { get; set; }
+
+    [Option("ilr-retype-value-types", HelpText = "il_recovery: also retype int/pointer-typed locals to struct types. Produces (StructType)0 casts, so it is off by default.")]
+    public bool IlRecoveryRetypeValueTypes { get; set; }
+
+    [Option("ilr-no-placeholder-conv", HelpText = "il_recovery: do not box / unbox.any / castclass around locals the type analysis left untyped.")]
+    public bool IlRecoveryNoPlaceholderConversions { get; set; }
+
+    [Option("ilr-no-struct-owner", HelpText = "il_recovery: do not load struct field owners and struct receivers by address.")]
+    public bool IlRecoveryNoStructOwnerAddresses { get; set; }
+
     internal bool AreForceOptionsValid
     {
         get

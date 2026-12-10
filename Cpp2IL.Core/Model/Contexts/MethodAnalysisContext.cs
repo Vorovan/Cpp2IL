@@ -70,7 +70,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
     public List<string> AnalysisWarnings = [];
 
-    public static int MaxMethodSizeBytes = 30000; // 30KB
+    /// <summary>
+    /// Bodies larger than this are not analyzed. Forwards to <see cref="IlRecoveryOptions.MaxMethodSizeBytes"/>.
+    /// </summary>
+    public static int MaxMethodSizeBytes
+    {
+        get => IlRecoveryOptions.MaxMethodSizeBytes;
+        set => IlRecoveryOptions.MaxMethodSizeBytes = value;
+    }
 
     public List<ParameterAnalysisContext> Parameters = [];
 

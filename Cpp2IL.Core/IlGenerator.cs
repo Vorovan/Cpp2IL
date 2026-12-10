@@ -5,6 +5,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -61,7 +62,9 @@ public static class IlGenerator
         var body = new CilMethodBody()
         {
             InitializeLocals = true, // Without this ILSpy does: CompilerServices.Unsafe.SkipInit(out object obj);
-            ComputeMaxStackOnBuild = false // There's stack imbalance somewhere, but this works for now
+            // The ISIL→CIL stack survives imbalance in some methods, so build-time computation would throw.
+            // MaxStack is computed by MaxStackFixer at the end of this method instead.
+            ComputeMaxStackOnBuild = false
         };
 
         definition.CilMethodBody = body;
@@ -100,6 +103,8 @@ public static class IlGenerator
                 context.Locals.Add(local);
         }
 
+        var retyper = new LocalRetyper(context);
+
         // Map ISIL locals to IL
         Dictionary<LocalVariable, CilLocalVariable> locals = [];
         foreach (var local in context.Locals)
@@ -116,6 +121,9 @@ public static class IlGenerator
             body.LocalVariables.Add(ilLocal);
             locals.Add(local, ilLocal);
         }
+
+        // From here on, use sites may retype a size-typed local and keep its CIL signature in sync
+        retyper.BindLocals(locals);
 
         /* foreach (var instruction in context.ControlFlowGraph!.Instructions)
         {
@@ -140,7 +148,7 @@ public static class IlGenerator
 
             foreach (var instruction in block.Instructions)
             {
-                var generated = GenerateInstructions(instruction, context, definition, locals, writeLine);
+                var generated = GenerateInstructions(instruction, context, definition, locals, writeLine, retyper);
                 instructionMap.Add(instruction, generated);
 
                 if (!blockEntryMap.ContainsKey(block) && generated.Count > 0)
@@ -221,6 +229,10 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldstr, Diagnostic("Warning: " + warning));
             instructions.Add(CilOpCodes.Call, writeLine);
         }
+
+        // MaxStack must not stay 0: decompilers validate every body against it
+        if (IlRecoveryOptions.ComputeMaxStack)
+            MaxStackFixer.Fix(body);
     }
 
     // Limit so we don't run into the 16mb limit (see AsmResolver issue #775)
@@ -261,7 +273,8 @@ public static class IlGenerator
     }
 
     private static List<CilInstruction> GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
-        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
+        LocalRetyper retyper)
     {
         var body = method.CilMethodBody!;
         var instructions = body.Instructions;
@@ -291,9 +304,9 @@ public static class IlGenerator
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
                     if (!field.Field.IsStatic)
-                        LoadLocal(field.Local, method, locals);
+                        LoadFieldOwner(field.Local, field.Field.DeclaringType, method, locals, retyper, true);
 
-                    LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType, retyper);
                     instructions.Add(field.Field.IsStatic ? CilOpCodes.Stsfld : CilOpCodes.Stfld, field.Field.ToFieldDescriptor());
                     break;
                 }
@@ -304,13 +317,13 @@ public static class IlGenerator
                 {
                     LoadLocal(target.Array, method, locals);
                     LoadOperand(target.Index, method, locals, writeLine);
-                    LoadOperand(instruction.Operands[1], method, locals, writeLine, stored);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, stored, retyper);
                     instructions.Add(CilOpCodes.Stelem, stored.ToTypeSignature().ToTypeDefOrRef());
                     break;
                 }
 
-                LoadOperand(instruction.Operands[1], method, locals, writeLine, DestinationType(instruction.Operands[0]));
-                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                LoadOperand(instruction.Operands[1], method, locals, writeLine, DestinationType(instruction.Operands[0]), retyper);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper, SourceType(instruction.Operands[1], context));
                 break;
 
             case OpCode.NewArr:
@@ -322,7 +335,7 @@ public static class IlGenerator
                 else
                     instructions.Add(CilOpCodes.Ldnull);
 
-                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper);
                 break;
 
             case OpCode.Newobj:
@@ -334,10 +347,10 @@ public static class IlGenerator
                     // the constructor declares (i.e. drop methodInfo)
                     var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructor.Parameters.Count).ToList();
                     for (var i = 0; i < constructorArgs.Count; i++)
-                        LoadOperand(constructorArgs[i], method, locals, writeLine, constructor.Parameters[i].ParameterType);
+                        LoadOperand(constructorArgs[i], method, locals, writeLine, constructor.Parameters[i].ParameterType, retyper);
 
                     instructions.Add(CilOpCodes.Newobj, constructor.ToMethodDescriptor());
-                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper);
 
                     constructorCall.OpCode = OpCode.Nop;
                     constructorCall.SetOperands();
@@ -346,12 +359,12 @@ public static class IlGenerator
                 {
                     // Nothing to fuse with, so the allocation was self-contained. The type is still right, so construct it bare.
                     instructions.Add(CilOpCodes.Newobj, parameterlessCtor.ToMethodDescriptor());
-                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper);
                 }
                 else
                 {
                     instructions.Add(CilOpCodes.Ldnull);
-                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper);
                 }
                 break;
 
@@ -359,13 +372,13 @@ public static class IlGenerator
                 if (instruction.Operands is [_, TypeAnalysisContext boxedType, var boxedValue])
                 {
                     // il2cpp_value_box takes the value by address, but IL boxes it by value
-                    LoadOperand(boxedValue is AddressOf { Target: LocalVariable byRef } ? byRef : boxedValue, method, locals, writeLine, boxedType);
+                    LoadOperand(boxedValue is AddressOf { Target: LocalVariable byRef } ? byRef : boxedValue, method, locals, writeLine, boxedType, retyper);
                     instructions.Add(CilOpCodes.Box, boxedType.ToTypeSignature().ToTypeDefOrRef());
                 }
                 else
                     instructions.Add(CilOpCodes.Ldnull);
 
-                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper);
                 break;
 
             case OpCode.Throw:
@@ -405,7 +418,17 @@ public static class IlGenerator
                 if (!targetMethod.IsStatic) // Load 'this' param
                 {
                     if ((instruction.Operands.Count - 1) >= thisParamIndex)
-                        LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
+                    {
+                        var receiver = instruction.Operands[thisParamIndex];
+
+                        // A struct receiver goes in by address; the address-of is already gone in ISIL
+                        if (IlRecoveryOptions.StructOwnerAddresses
+                            && receiver is LocalVariable receiverLocal
+                            && receiverLocal.Type is { IsValueType: true } && targetMethod.DeclaringType?.IsValueType == true)
+                            LoadFieldOwner(receiverLocal, null, method, locals, retyper, true);
+                        else
+                            LoadOperand(receiver, method, locals, writeLine, targetMethod.DeclaringType, retyper);
+                    }
                     else
                     {
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})"));
@@ -425,7 +448,7 @@ public static class IlGenerator
                     var parameterType = targetMethod.Parameters[i].ParameterType;
 
                     if (i < availableArgs)
-                        LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
+                        LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType, retyper);
                     else
                         PushDefaultOf(parameterType, instructions);
                 }
@@ -437,7 +460,7 @@ public static class IlGenerator
                 if (!targetMethod.IsVoid)
                 {
                     if (instruction.OpCode == OpCode.Call)
-                        StoreToOperand(instruction.Operands[1], method, locals, writeLine);
+                        StoreToOperand(instruction.Operands[1], method, locals, writeLine, retyper, targetMethod.ReturnType);
                     else
                         instructions.Add(CilOpCodes.Pop);
                 }
@@ -453,7 +476,7 @@ public static class IlGenerator
                 if (!context.IsVoid)
                 {
                     if (instruction.Operands.Count == 1)
-                        LoadOperand(instruction.Operands[0], method, locals, writeLine, context.ReturnType);
+                        LoadOperand(instruction.Operands[0], method, locals, writeLine, context.ReturnType, retyper);
                     else
                         instructions.Add(CilOpCodes.Ldnull); // ret still pops a value even if we lost track of it
                 }
@@ -500,17 +523,21 @@ public static class IlGenerator
             case OpCode.Xor:
                 // klass pointer read => GetType
                 if (instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
-                    && TryEmitExactTypeComparison(instruction, method, locals, writeLine))
+                    && TryEmitExactTypeComparison(instruction, context, method, locals, writeLine, retyper))
                     break;
 
                 // Float arithmetic on a promoted integer operand needs an explicit conversion, so both
                 // operands are coerced to the (float) result type. A no-op when they already match.
                 var floatConversion = FloatArithmeticConversion(instruction);
 
-                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                // Arithmetic operands carry no type of their own, so the destination type is what the
+                // untyped slots have to be unboxed to. Comparisons are left alone: they run on references too.
+                var arithmeticType = ArithmeticOperandType(instruction, context);
+
+                LoadOperand(instruction.Operands[1], method, locals, writeLine, arithmeticType, retyper);
                 if (floatConversion is { } conv1)
                     instructions.Add(conv1);
-                LoadOperand(instruction.Operands[2], method, locals, writeLine);
+                LoadOperand(instruction.Operands[2], method, locals, writeLine, arithmeticType, retyper);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
 
@@ -553,12 +580,15 @@ public static class IlGenerator
                     case OpCode.Xor: instructions.Add(CilOpCodes.Xor); break;
                 }
 
-                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper,
+                    IsComparison(instruction.OpCode)
+                        ? context.AppContext.SystemTypes.SystemBooleanType
+                        : SourceType(instruction.Operands[1], context));
                 break;
 
             case OpCode.Not:
             case OpCode.Negate:
-                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                LoadOperand(instruction.Operands[1], method, locals, writeLine, ArithmeticOperandType(instruction, context), retyper);
 
                 if (instruction.OpCode == OpCode.Negate)
                     instructions.Add(CilOpCodes.Neg);
@@ -570,7 +600,7 @@ public static class IlGenerator
                 else
                     instructions.Add(CilOpCodes.Not);
 
-                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper, SourceType(instruction.Operands[1], context));
                 break;
 
             default:
@@ -582,6 +612,22 @@ public static class IlGenerator
         return instructions.ToList().GetRange(startIndex, instructions.Count - startIndex); // Return added IL
     }
     
+    /// <summary>
+    /// Type an arithmetic operand has to be: the destination's own type when it is a value type, else a
+    /// plain Int32. Only used to bridge slots the type analysis left untyped.
+    /// </summary>
+    private static TypeAnalysisContext ArithmeticOperandType(Instruction instruction, MethodAnalysisContext context)
+    {
+        if (instruction.Operands.FirstOrDefault() is LocalVariable { Type: { } destinationType } && destinationType.IsValueType)
+            return destinationType;
+
+        foreach (var operand in instruction.Operands.Skip(1))
+            if (operand is LocalVariable { Type: { } operandType } && operandType.IsValueType && !IlRecoveryTypes.IsSizeTyped(operandType))
+                return operandType;
+
+        return context.AppContext.SystemTypes.SystemInt32Type;
+    }
+
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
 
     // Try find the follow up CallVoid for a constructor, after a Newobj.
@@ -627,11 +673,26 @@ public static class IlGenerator
 
     private static void LoadOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
-        TypeAnalysisContext? expectedType = null)
+        TypeAnalysisContext? expectedType = null, LocalRetyper? retyper = null)
     {
         var instructions = method.CilMethodBody!.Instructions;
 
         var module = method.DeclaringModule!;
+
+        // A value we cannot model still has to land on the stack with the type the consumer wants
+        void PushUnknownPlaceholder(TypeAnalysisContext? preferred)
+        {
+            var type = preferred ?? retyper?.SystemTypes.SystemIntPtrType;
+
+            if (type is null)
+            {
+                instructions.Add(CilOpCodes.Ldc_I4_0);
+                instructions.Add(CilOpCodes.Conv_I);
+                return;
+            }
+
+            PushDefaultOf(type, instructions);
+        }
 
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
         // and read back as a cast from a number.
@@ -659,7 +720,10 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldstr, s.Value);
                 break;
             case LocalVariable local:
+                // A local that only ever shows up in typed positions is a reference/struct, not a number
+                retyper?.Apply(local, expectedType);
                 LoadLocal(local, method, locals);
+                retyper?.EmitLoadBridge(local, expectedType, module, instructions);
                 break;
             case ArrayLength arrayLength:
                 LoadLocal(arrayLength.Array, method, locals);
@@ -670,17 +734,39 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldloca, locals[addressed]);
                 break;
             case AddressOf { Target: ArrayAccess elementAddress }:
+            {
+                var addressedElement = GetArrayElementType(elementAddress.Array, expectedType);
+
+                if (addressedElement == null)
+                {
+                    instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Array element type unknown: {elementAddress}"));
+                    instructions.Add(CilOpCodes.Call, writeLine);
+                    LoadLocal(elementAddress.Array, method, locals);
+                    break;
+                }
+
                 LoadLocal(elementAddress.Array, method, locals);
                 LoadOperand(elementAddress.Index, method, locals, writeLine);
-                instructions.Add(CilOpCodes.Ldelema,
-                    ((SzArrayTypeAnalysisContext)elementAddress.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
+                instructions.Add(CilOpCodes.Ldelema, addressedElement.ToTypeSignature().ToTypeDefOrRef());
                 break;
+            }
             case ArrayAccess arrayAccess:
+            {
+                var loadedElement = GetArrayElementType(arrayAccess.Array, expectedType);
+
+                if (loadedElement == null)
+                {
+                    instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Array element type unknown: {arrayAccess}"));
+                    instructions.Add(CilOpCodes.Call, writeLine);
+                    instructions.Add(CilOpCodes.Ldc_I4_0);
+                    break;
+                }
+
                 LoadLocal(arrayAccess.Array, method, locals);
                 LoadOperand(arrayAccess.Index, method, locals, writeLine);
-                instructions.Add(CilOpCodes.Ldelem,
-                    ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
+                instructions.Add(CilOpCodes.Ldelem, loadedElement.ToTypeSignature().ToTypeDefOrRef());
                 break;
+            }
             case FieldReference field:
                 if (field.Field.IsStatic)
                 {
@@ -688,6 +774,8 @@ public static class IlGenerator
                     break;
                 }
 
+                // ldfld wants a managed instance under the field, and the owner local is usually size-typed
+                retyper?.Apply(field.Local, field.Field.DeclaringType);
                 LoadLocal(field.Local, method, locals);
                 instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 break;
@@ -699,15 +787,26 @@ public static class IlGenerator
 
                     // A load through a managed pointer (byref) dereferences it to yield the referent.
                     if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
+                    {
                         instructions.Add(referent.IsValueType
                             ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
+                            : new CilInstruction(CilOpCodes.Ldind_Ref));
+                        break;
+                    }
+
+                    // il2cpp keeps references (and struct pointers) in size-typed locals, so a load through
+                    // one is a dereference. The use site is what says which type comes out of it.
+                    if (IlRecoveryOptions.DereferencePointerLoads
+                        && expectedType is { } dereferenced && IlRecoveryTypes.IsSizeTyped(local2.Type)
+                        && IlRecoveryTypes.IsIlLocalType(dereferenced))
+                        instructions.Add(dereferenced.IsValueType
+                            ? new CilInstruction(CilOpCodes.Ldobj, dereferenced.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Ldind_Ref));
                     break;
                 }
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand));
                 instructions.Add(CilOpCodes.Call, writeLine);
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
+                PushUnknownPlaceholder(expectedType);
                 break;
             case RuntimeMethodInfoAnalysisContext runtimeMethod:
                 // A delegate constructor takes its target as a native pointer, which is exactly ldftn.
@@ -718,8 +817,7 @@ public static class IlGenerator
                 }
 
                 //Not fully implemented, these basically shouldn't actually ever exist in the final IL.
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
+                PushUnknownPlaceholder(expectedType);
                 break;
             case RuntimeFieldInfoAnalysisContext runtimeField:
                 // fieldof(F), e.g. the handle InitializeArray takes.
@@ -729,13 +827,11 @@ public static class IlGenerator
                     break;
                 }
 
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
+                PushUnknownPlaceholder(expectedType);
                 break;
             case RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext
                 or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext:
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
+                PushUnknownPlaceholder(expectedType);
                 break;
             case TypeAnalysisContext type:
                 //typeof(T)
@@ -757,8 +853,9 @@ public static class IlGenerator
         }
     }
     
-    private static bool TryEmitExactTypeComparison(Instruction instruction, MethodDefinition method,
-        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    private static bool TryEmitExactTypeComparison(Instruction instruction, MethodAnalysisContext context,
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
+        LocalRetyper retyper)
     {
         var left = instruction.Operands[1];
         var right = instruction.Operands[2];
@@ -792,7 +889,8 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ceq);
         }
 
-        StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+        StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper,
+            context.AppContext.SystemTypes.SystemBooleanType);
         return true;
     }
     
@@ -823,8 +921,29 @@ public static class IlGenerator
             case "System.Single": instructions.Add(CilOpCodes.Ldc_R4, 0f); break;
             case "System.Double": instructions.Add(CilOpCodes.Ldc_R8, 0d); break;
             case "System.Int64" or "System.UInt64": instructions.Add(CilOpCodes.Ldc_I8, 0L); break;
+            case "System.IntPtr" or "System.UIntPtr": instructions.Add(CilOpCodes.Ldc_I4_0); instructions.Add(CilOpCodes.Conv_I); break;
             default: instructions.Add(CilOpCodes.Ldc_I4_0); break;
         }
+    }
+
+    /// <summary>
+    /// Element type of an array local, falling back to the type the use site demands (a byref hint is
+    /// the address of the element). Null means the array never got a usable type.
+    /// </summary>
+    private static TypeAnalysisContext? GetArrayElementType(LocalVariable array, TypeAnalysisContext? expectedType)
+    {
+        var hint = expectedType switch
+        {
+            ByRefTypeAnalysisContext byRef => byRef.ElementType,
+            _ => expectedType
+        };
+
+        return array.Type switch
+        {
+            SzArrayTypeAnalysisContext szArray => szArray.ElementType,
+            ArrayTypeAnalysisContext arrayType => arrayType.ElementType,
+            _ => hint is { } value && IlRecoveryTypes.IsIlLocalType(value) ? value : null
+        };
     }
 
     private static bool IsBoolean(IOperand operand, MethodAnalysisContext context) =>
@@ -832,6 +951,33 @@ public static class IlGenerator
 
     private static bool IsZeroConstant(IOperand operand) => operand is Immediate { Value: 0 };
     
+    /// <summary>
+    /// Managed type of the value an ISIL operand produces, used to bridge the slots the type analysis
+    /// left untyped. Null means "not known", which leaves the instruction as it was.
+    /// </summary>
+    private static TypeAnalysisContext? SourceType(IOperand operand, MethodAnalysisContext context)
+    {
+        var systemTypes = context.AppContext.SystemTypes;
+
+        return operand switch
+        {
+            LocalVariable local => local.Type,
+            FieldReference field => field.Field.FieldType,
+            Immediate { Value: >= int.MinValue and <= int.MaxValue } => systemTypes.SystemInt32Type,
+            Immediate => systemTypes.SystemInt64Type,
+            FloatLiteral => systemTypes.SystemSingleType,
+            DoubleLiteral => systemTypes.SystemDoubleType,
+            StringLiteral => systemTypes.SystemStringType,
+            ArrayLength => systemTypes.SystemInt32Type,
+            ArrayAccess { Array.Type: SzArrayTypeAnalysisContext szArray } => szArray.ElementType,
+            _ => null
+        };
+    }
+
+    private static bool IsComparison(OpCode opCode) =>
+        opCode is OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckGreater or OpCode.CheckLess
+            or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual;
+
     private static TypeAnalysisContext? DestinationType(IOperand destination) =>
         destination switch
         {
@@ -840,6 +986,36 @@ public static class IlGenerator
             ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
             _ => null
         };
+
+    /// <summary>
+    /// Loads the owner of a field. <c>stfld</c> and instance calls on a value type need the address of
+    /// the owner: a copy of the struct on the stack is not an address, and the address-of is lost on the
+    /// ISIL side, so the plain ldloc the generator used to emit fails validation for every struct field
+    /// write ("Expected native int or pointer, but got VT").
+    /// </summary>
+    private static void LoadFieldOwner(LocalVariable owner, TypeAnalysisContext? ownerType, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, LocalRetyper? retyper, bool requiresAddress)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+
+        if (requiresAddress && IlRecoveryOptions.StructOwnerAddresses
+            && !owner.IsThis && owner.Type is { IsValueType: true })
+        {
+            var parameter = method.Parameters.FirstOrDefault(p => p.Name == owner.Name);
+
+            if (parameter != null)
+                instructions.Add(CilOpCodes.Ldarga, parameter);
+            else if (locals.ContainsKey(owner))
+                instructions.Add(CilOpCodes.Ldloca, locals[owner]);
+            else
+                LoadLocal(owner, method, locals);
+
+            return;
+        }
+
+        retyper?.Apply(owner, ownerType);
+        LoadLocal(owner, method, locals);
+    }
 
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {
@@ -860,13 +1036,15 @@ public static class IlGenerator
     }
 
     private static void StoreToOperand(IOperand operand, MethodDefinition method,
-        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine, LocalRetyper? retyper = null,
+        TypeAnalysisContext? storedType = null)
     {
         var instructions = method.CilMethodBody!.Instructions;
 
         switch (operand)
         {
             case LocalVariable local:
+                retyper?.EmitStoreBridge(local, storedType, method.DeclaringModule!, instructions);
                 instructions.Add(CilOpCodes.Stloc, locals[local]);
                 break;
 
@@ -885,14 +1063,24 @@ public static class IlGenerator
                 method.CilMethodBody!.LocalVariables.Add(scratch);
 
                 instructions.Add(CilOpCodes.Stloc, scratch);
-                LoadLocal(field.Local, method, locals);
+                LoadFieldOwner(field.Local, field.Field.DeclaringType, method, locals, retyper, true);
                 instructions.Add(CilOpCodes.Ldloc, scratch);
                 instructions.Add(CilOpCodes.Stfld, fieldDescriptor);
                 break;
 
             case ArrayAccess arrayAccess:
                 // stelem needs array and index before the value, so the same trick as stfld
-                var elementType = ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType;
+                var storedElement = GetArrayElementType(arrayAccess.Array, null);
+
+                if (storedElement == null)
+                {
+                    instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Array element type unknown: {arrayAccess}"));
+                    instructions.Add(CilOpCodes.Call, writeLine);
+                    instructions.Add(CilOpCodes.Pop);
+                    break;
+                }
+
+                var elementType = storedElement;
                 var elementScratch = new CilLocalVariable(elementType.ToTypeSignature());
                 method.CilMethodBody!.LocalVariables.Add(elementScratch);
 

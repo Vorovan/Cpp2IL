@@ -21,9 +21,15 @@ public class StackAnalyzer
     private Dictionary<Instruction, StackState> _instructionState = [];
 
     /// <summary>
-    /// Max allowed count of blocks to visit (-1 for no limit).
+    /// Max allowed count of blocks to visit (-1 for no limit). Forwards to
+    /// <see cref="IlRecoveryOptions.MaxBlockVisitCount"/>; raised well over the upstream 500 000 so deep
+    /// state-machine loops converge instead of being dropped.
     /// </summary>
-    public static int MaxBlockVisitCount = 500000; //High enough to not be legitimately hit, but still give up if something loops infinitely.
+    public static int MaxBlockVisitCount
+    {
+        get => IlRecoveryOptions.MaxBlockVisitCount;
+        set => IlRecoveryOptions.MaxBlockVisitCount = value;
+    }
 
     public static void Analyze(MethodAnalysisContext method)
     {

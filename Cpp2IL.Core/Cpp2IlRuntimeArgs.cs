@@ -1,5 +1,6 @@
 ﻿using System.Collections.Generic;
 using AssetRipper.Primitives;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Api;
 
 namespace Cpp2IL.Core;
@@ -23,4 +24,14 @@ public class Cpp2IlRuntimeArgs
     public string OutputRootDirectory = null!;
 
     public bool LowMemoryMode;
+
+    //dll_il_recovery tuning, applied to IlRecoveryOptions by the host application
+    public int IlRecoveryMaxMethodSizeBytes = IlRecoveryOptions.MaxMethodSizeBytes;
+    public int IlRecoveryMaxBlockVisitCount = IlRecoveryOptions.MaxBlockVisitCount;
+    public bool IlRecoveryRetypeLocals = IlRecoveryOptions.RetypeLocalsFromUseSites;
+    public bool IlRecoveryDereferencePointerLoads = IlRecoveryOptions.DereferencePointerLoads;
+    public bool IlRecoveryComputeMaxStack = IlRecoveryOptions.ComputeMaxStack;
+    public bool IlRecoveryRetypeToValueTypes = IlRecoveryOptions.RetypeToValueTypes;
+    public bool IlRecoveryPlaceholderConversions = IlRecoveryOptions.InsertPlaceholderConversions;
+    public bool IlRecoveryStructOwnerAddresses = IlRecoveryOptions.StructOwnerAddresses;
 }

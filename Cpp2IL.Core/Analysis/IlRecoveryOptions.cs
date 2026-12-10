@@ -250,7 +250,9 @@ public sealed class LocalRetyper(MethodAnalysisContext method)
         if (!IsPlaceholderSlot(local))
             return;
 
-        if (!IlRecoveryTypes.IsIlLocalType(demandedType))
+        // The load bridge takes a value out of the slot, so anything unbox.any / castclass can target is
+        // usable here - integers included, which is exactly what arithmetic on those slots demands.
+        if (demandedType.FullName == "System.Void" || demandedType is ByRefTypeAnalysisContext)
             return;
 
         // Numbers and structs live boxed in those slots, so the load has to unbox them back

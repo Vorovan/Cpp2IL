@@ -68,6 +68,8 @@ public class StackAnalyzer
 
     // consider mov [reg], [stack pointer]
     // now we need to handle [reg] as if it were a stack pointer, forever.
+    // consider mov [reg], [stack pointer]
+    // now we need to handle [reg] as if it were a stack pointer, forever.
     private void ResolveFrameAliases(ISILControlFlowGraph graph)
     {
         var aliases = new Dictionary<string, int>();

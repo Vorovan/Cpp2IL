@@ -584,7 +584,8 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper,
                     IsComparison(instruction.OpCode)
                         ? context.AppContext.SystemTypes.SystemBooleanType
-                        : SourceType(instruction.Operands[1], context));
+                        // the arithmetic result has the arithmetic type, not the type of an operand slot
+                        : arithmeticType);
                 break;
 
             case OpCode.Not:

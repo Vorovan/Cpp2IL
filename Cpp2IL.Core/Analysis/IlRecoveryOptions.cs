@@ -185,7 +185,9 @@ public sealed class LocalRetyper(MethodAnalysisContext method)
         if (_sizeOnlyLocals.Contains(local))
             return;
 
-        // Only size-typed locals are guesses; a local already typed as e.g. a struct stays as it is
+        // Only size-typed locals are guesses; a local already typed as e.g. a struct stays as it is.
+        // Untyped locals are not retyped here: they reach the generator as memory bases, where no use
+        // site hint exists, and that measured as a no-op on a Unity 6 x64 corpus.
         if (!IlRecoveryTypes.IsSizeTyped(local.Type))
             return;
 

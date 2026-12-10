@@ -818,7 +818,7 @@ public static class IlGenerator
                 if (TryEmitFieldLoad(memory, method, locals, retyper, instructions, expectedType))
                     break;
 
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic(DescribeMemoryAccess(memory, false)));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 PushUnknownPlaceholder(expectedType);
                 break;
@@ -1007,6 +1007,36 @@ public static class IlGenerator
     /// offset can land inside a value-type field ([b+8] == b.Impact.X), hence a path. A zero offset on a
     /// byref is the dereference itself, which the callers handle separately.
     /// </summary>
+    /// <summary>
+    /// What a memory access the member resolver could not model actually touches. Most of them are not
+    /// unmanaged data at all: il2cpp reads its own class / method metadata through the same pointer +
+    /// offset shape, and static fields are read through an absolute address. Saying which one it is
+    /// keeps the "unmanaged" bucket honest and tells the reader what the code is looking at.
+    /// </summary>
+    private static string DescribeMemoryAccess(MemoryOperand memory, bool isStore)
+    {
+        var direction = isStore ? "store" : "load";
+
+        if (memory.IsConstant)
+            return $"Static field storage {direction} at 0x{memory.Addend:X} (not resolved to a field)";
+
+        var baseType = memory.Base switch
+        {
+            LocalVariable local => local.Type?.FullName,
+            _ => null
+        };
+
+        if (baseType is not null && IsRuntimeMetadataType(baseType))
+            return $"il2cpp runtime metadata {direction}: {baseType} +0x{Math.Abs(memory.Addend):X}";
+
+        return $"Unmanaged memory {direction}: {memory}";
+    }
+
+    private static bool IsRuntimeMetadataType(string fullName) =>
+        fullName.StartsWith("Il2Cpp", StringComparison.Ordinal)
+        || fullName.Contains("Rgctx", StringComparison.Ordinal)
+        || fullName.Contains("StaticFieldStorage", StringComparison.Ordinal);
+
     private static List<FieldAnalysisContext>? ResolveFieldPath(TypeAnalysisContext? baseType, long addend, int depth = 0)
     {
         if (baseType is null || addend < 0 || depth > 4)
@@ -1276,7 +1306,7 @@ public static class IlGenerator
                 if (TryEmitFieldStore(memory, method, locals, retyper, instructions))
                     break;
 
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory store: " + operand));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic(DescribeMemoryAccess(memory, true)));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Pop);
                 break;

@@ -128,9 +128,14 @@ The walk now keeps the first incoming value at a disagreeing merge, records the 
 the visit cap stays as the safety net it was meant to be. Upstream behaviour is available with
 `--ilr-repropagate-merge-state` for A/B.
 
-### 10. `System.Object` slots as placeholders — measured neutral, off by defaultWidening the bridge set of §4 to locals the analysis resolved to exactly `System.Object` moved the
-subset metric from 25 200 to 25 205 type-mismatch comments, i.e. nothing, while turning resolved slots
-into cast sites. It stays behind `--ilr-object-placeholder`, off.
+### 10. `System.Object` slots as placeholders — measured neutral, off by default
+Widening the bridge set of §4 to locals the analysis resolved to exactly `System.Object` moved the
+subset metric from 25 200 to 25 205 type-mismatch comments, i.e. nothing, and re-measured after §12 it
+is 26 007 → 26 012, slightly negative. A bridge into a slot the analysis resolved on purpose is a
+fabricated cast, so it stays behind `--ilr-object-placeholder`, off.
+
+§12 is a different thing: it bridges slots that are *untyped* (`local.Type is null`), which the
+generator declares as placeholders.
 
 ### 11. Generic struct layouts were computed like reference types
 `GenericInstanceFieldLayout` started the instance layout at `2 * pointerSize`, which is the object header
@@ -156,6 +161,24 @@ Cpp2ILHelpers.NoteDecompilerIssue(                                ReadOnlySpan<P
 bool flag2 = (nint)obj2 >= 0;                                     …
 ```
 
+### 12. The bridges have to be paired, and integral demands are legal
+§4 shipped with a load bridge that rejected integral demands (`IsIlLocalType` excludes the size-typed
+types). Arithmetic on a placeholder slot demands exactly that, so `state - 1` on a placeholder stayed
+untyped: ILSpy answered `Unknown result type` for the operation and `Expected Obj, but got Unknown` for
+everything consuming it.
+
+Two changes:
+- the load bridge takes any type `unbox.any` / `castclass` can target, integers included;
+- the store bridge for arithmetic results uses the *arithmetic* type, not the operand slot's type, so
+  the value flowing back into a placeholder slot is boxed on the way in.
+
+That is the largest single noise reduction of the fork: full-tree `Expected …` comments 417 752 →
+318 384, `Unknown result type` 94 307 → 21 485 (−77 %), and on the A/B subset `Expected Obj, but got I4`
+6 950 → 315.
+
+The asymmetry was only visible as a delta: the first cut removed the `Unknown` family while adding 6 330
+`Expected Obj, but got I4`, and that is what pointed at the unboxed value returning to a slot unboxed.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -163,20 +186,22 @@ Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `Gam
 ilspycmd 11.2.0.10050, fixed reference set, both sides of every A/B. Harness:
 `tools/ab_il_recovery.sh`, full-tree metrics: `scripts/metrics.sh`.
 
-Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `529a70b`:
+Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `8ddc589`:
 
 | metric | baseline | plus | Δ |
 |---|---|---|---|
 | methods decompiled | 115 037 / 115 040 | **115 040 / 115 040** | 100 %, no stubs |
-| ILSpy `Expected …, but got …` comments | 555 138 | 417 752 | **−24.7 %** |
-| `Unknown result type` comments | 94 734 | 94 307 | −0.5 % |
-| files carrying IL diagnostics | 9 152 | 9 050 | −102 |
-| decompiled lines | 5 569 722 | 5 478 987 | −90 735 |
+| ILSpy `Expected …, but got …` comments | 555 138 | **318 384** | **−42.6 %** |
+| `Unknown result type` comments | 94 734 | **21 485** | **−77.3 %** |
+| files carrying IL diagnostics | 9 152 | 9 005 | −147 |
+| decompiled lines | 5 569 722 | 5 308 616 | −261 106 |
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
 | `Stack state not settling` | 3 | **0** | −3 |
-| `Unmanaged memory load` placeholders | 259 818 | 222 226 | **−37 592** |
+| `Unmanaged memory load` placeholders | 259 818 | 222 247 | **−37 571** |
 | `Unmanaged memory store` | 0 (silently popped) | 81 064 | reported, not hidden |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
+
+On the fixed A/B subset (1 105 files) the same comparison: 35 634 → 19 914 `Expected …` comments (−44.1 %).
 
 Recovered content, from the bodies that used to be skipped:
 
@@ -201,21 +226,22 @@ Test suite: `Cpp2IL.Core.Tests` 86/86 pass on the fork (upstream suite, unmodifi
 - No method in this corpus is dropped any more: **115 040 / 115 040**. Where the graph is genuinely
   ambiguous (25 merge sites here), the body carries `Stack size conflict …` or
   `Method ends with non empty stack …` instead of becoming a stub.
-- The `Unmanaged memory load` set is down 37 592 but not gone (222 226). The remaining shapes are not
-  field accesses: `[vN @ rbp_v1+100]` is a frame slot whose local has no type (the largest group, needs
-  type propagation), `[x+40]` on `Il2CppClass<T>` / `System.Object` / `Il2CppMethodInfo` is the runtime
-  class / method metadata, and `[184B5AC18]` is the absolute address of a static field's storage. The
-  last one is resolvable in principle: LibCpp2IL does not expose the image `static-fields data` base or
-  the per-field static offset for metadata v108, so that lookup is a metadata-parsing task, not an
-  IL-generator one.
-- Remaining ILSpy noise after the changes, top classes: `Expected I, but got Obj` (4 362), `Expected
-  Obj, but got Unknown` (4 203), `Expected VT, but got Ref` (3 061). The last one is visible in
-  `AirBomb.Write`: the receiver is a raw pointer computed by `AddByteOffset`, IL2CPP calls the struct
-  method on it, and valid CIL cannot call an instance method on a native int — rendering
+- The `Unmanaged memory load` set is down 37 571 but not gone (222 247). The remaining shapes are not
+  field accesses: `[vN @ rbp_v1+100]` (18 819) is relative to `rbp`, which the lifter never assigns from
+  `rsp`, so making them frame slots needs a frame layout that ISIL does not record — measured: extending
+  `ResolveFrameAliases` to local bases registered 0 aliases across 5 296 methods, so that code was
+  dropped again rather than kept; `[x+40]` on `Il2CppClass<T>` / `Il2CppMethodInfo` (82 268) is runtime
+  class / method metadata; and `[184B5AC18]` (10 544) is the absolute address of a static field's
+  storage. The last one is resolvable in principle: LibCpp2IL does not expose the image
+  `static-fields data` base or the per-field static offset for metadata v108, so that lookup is a
+  metadata-parsing task, not an IL-generator one.
+- Remaining ILSpy noise after the changes, top classes on the A/B subset: `Expected I, but got Obj`
+  (4 363), `Expected VT, but got Ref` (3 061), `Expected Obj, but got I` (2 459). The middle one is
+  visible in `AirBomb.Write`: the receiver is a raw pointer computed by `AddByteOffset`, IL2CPP calls
+  the struct method on it, and valid CIL cannot call an instance method on a native int — rendering
   `((Pos*)ptr)->Write(ref w)` is the honest answer, and forcing a struct copy there would make the
-  callee mutate a copy. The first two come from locals the type analysis resolved to `System.Object`
-  (see §10: widening the bridge there measures neutral) and need type propagation in
-  `MetadataResolver`, not patches to the IL emitter.
+  callee mutate a copy. The others come from locals the type analysis resolved to `System.Object`
+  (see §10) and need type propagation in `MetadataResolver`, not patches to the IL emitter.
 - A `box`/`unbox.any` bridge is a reconstruction of what the slot must have held, not a fact from the
   binary. It is always paired (box in, unbox out) and only on untyped slots, and the C# reads as a
   cast, so the reader can see where it happened.

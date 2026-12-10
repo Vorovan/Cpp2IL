@@ -28,10 +28,12 @@ public class Cpp2IlRuntimeArgs
     //dll_il_recovery tuning, applied to IlRecoveryOptions by the host application
     public int IlRecoveryMaxMethodSizeBytes = IlRecoveryOptions.MaxMethodSizeBytes;
     public int IlRecoveryMaxBlockVisitCount = IlRecoveryOptions.MaxBlockVisitCount;
+    public bool IlRecoveryKeepFirstMergeState = IlRecoveryOptions.KeepFirstMergeState;
     public bool IlRecoveryRetypeLocals = IlRecoveryOptions.RetypeLocalsFromUseSites;
     public bool IlRecoveryDereferencePointerLoads = IlRecoveryOptions.DereferencePointerLoads;
     public bool IlRecoveryComputeMaxStack = IlRecoveryOptions.ComputeMaxStack;
     public bool IlRecoveryRetypeToValueTypes = IlRecoveryOptions.RetypeToValueTypes;
     public bool IlRecoveryPlaceholderConversions = IlRecoveryOptions.InsertPlaceholderConversions;
+    public bool IlRecoveryTreatObjectAsPlaceholder = IlRecoveryOptions.TreatObjectAsPlaceholder;
     public bool IlRecoveryStructOwnerAddresses = IlRecoveryOptions.StructOwnerAddresses;
 }

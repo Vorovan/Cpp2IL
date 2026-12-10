@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -783,6 +784,14 @@ public static class IlGenerator
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
                     && memory.Base is LocalVariable local2)
                 {
+                    // [structPtr] read as a single value is the first field of the struct, not the struct
+                    if (expectedType is { } demanded && IsFirstFieldValueAccess(local2.Type, demanded, out var firstField))
+                    {
+                        LoadFieldOwner(local2, firstField.DeclaringType, method, locals, retyper, false);
+                        instructions.Add(CilOpCodes.Ldfld, firstField.ToFieldDescriptor());
+                        break;
+                    }
+
                     LoadLocal(local2, method, locals);
 
                     // A load through a managed pointer (byref) dereferences it to yield the referent.
@@ -804,6 +813,10 @@ public static class IlGenerator
                             : new CilInstruction(CilOpCodes.Ldind_Ref));
                     break;
                 }
+                // [byref/object + constant offset] is a field access, same as on the store side
+                if (TryEmitFieldLoad(memory, method, locals, retyper, instructions, expectedType))
+                    break;
+
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 PushUnknownPlaceholder(expectedType);
@@ -988,6 +1001,156 @@ public static class IlGenerator
         };
 
     /// <summary>
+    /// The field a memory operand's offset points at, as a path. il2cpp passes structs as pointers and
+    /// the lifter keeps the member access as [pointer + offset], so the offset identifies the field. The
+    /// offset can land inside a value-type field ([b+8] == b.Impact.X), hence a path. A zero offset on a
+    /// byref is the dereference itself, which the callers handle separately.
+    /// </summary>
+    private static List<FieldAnalysisContext>? ResolveFieldPath(TypeAnalysisContext? baseType, long addend, int depth = 0)
+    {
+        if (baseType is null || addend < 0 || depth > 4)
+            return null;
+
+        var owner = baseType switch
+        {
+            ByRefTypeAnalysisContext byRef => byRef.ElementType,
+            PointerTypeAnalysisContext pointer => pointer.ElementType,
+            _ => baseType
+        };
+
+        if (owner is null || owner is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext)
+            return null;
+
+        // Generic instances carry no field offsets in metadata, so the layout pass computes them
+        if (owner is GenericInstanceTypeAnalysisContext genericInstance)
+            return GenericInstanceFieldLayout.FindFieldAtOffset(genericInstance.GenericType, addend) is { } genericField
+                ? [genericField]
+                : null;
+
+        foreach (var field in EnumerateInstanceFields(owner))
+        {
+            var offset = field.Offset;
+
+            if (offset < 0)
+                continue;
+
+            if (offset == addend)
+                return [field];
+
+            if (depth >= 4)
+                continue;
+
+            if (offset < addend && field.FieldType is { IsValueType: true } nestedType && !nestedType.IsEnumType
+                && ResolveFieldPath(nestedType, addend - offset, depth + 1) is { } innerPath)
+            {
+                var path = new List<FieldAnalysisContext> { field };
+                path.AddRange(innerPath);
+                return path;
+            }
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<FieldAnalysisContext> EnumerateInstanceFields(TypeAnalysisContext type)
+    {
+        for (var current = type; current != null; current = current.BaseType)
+            foreach (var field in current.Fields)
+                if (!field.IsStatic)
+                    yield return field;
+    }
+
+    /// <summary>
+    /// [structPtr + 0] read as a single value is a read of the struct's first field: the lifter folds the
+    /// zero offset away. Only claimed when the demanded type is exactly that field's type, so a plain
+    /// dereference of the struct itself stays a dereference.
+    /// </summary>
+    private static bool IsFirstFieldValueAccess(TypeAnalysisContext? baseType, TypeAnalysisContext demanded,
+        out FieldAnalysisContext field)
+    {
+        field = null!;
+
+        if (baseType is not ByRefTypeAnalysisContext { ElementType: { } target })
+            return false;
+
+        if (!target.IsValueType || target.IsEnumType || demanded == target)
+            return false;
+
+        if (target.Fields.FirstOrDefault(f => !f.IsStatic && f.Offset == 0) is not { } candidate || candidate.FieldType != demanded)
+            return false;
+
+        field = candidate;
+        return true;
+    }
+
+    private static bool TryEmitFieldLoad(MemoryOperand memory, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, LocalRetyper? retyper, CilInstructionCollection instructions,
+        TypeAnalysisContext? expectedType = null)
+    {
+        if (memory.Scale != 0 || memory.Index != null || memory.Base is not LocalVariable owner)
+            return false;
+
+        try
+        {
+            List<FieldAnalysisContext>? path;
+
+            if (memory.Addend == 0 && expectedType is { } demanded
+                && IsFirstFieldValueAccess(owner.Type, demanded, out var firstField))
+                path = [firstField];
+            else
+                path = ResolveFieldPath(owner.Type, memory.Addend);
+
+            if (path is not { Count: > 0 })
+                return false;
+
+            LoadFieldOwner(owner, path[0].DeclaringType, method, locals, retyper, false);
+
+            foreach (var field in path)
+                instructions.Add(CilOpCodes.Ldfld, field.ToFieldDescriptor());
+
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryEmitFieldStore(MemoryOperand memory, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, LocalRetyper? retyper, CilInstructionCollection instructions)
+    {
+        if (memory.Scale != 0 || memory.Index != null || memory.Base is not LocalVariable owner)
+            return false;
+
+        try
+        {
+            if (ResolveFieldPath(owner.Type, memory.Addend) is not { Count: > 0 } path)
+                return false;
+
+            var targetField = path[^1];
+
+            // stfld wants the instance under the value, and the value is already on the stack: park it
+            var scratch = new CilLocalVariable(targetField.FieldType.ToTypeSignature());
+            method.CilMethodBody!.LocalVariables.Add(scratch);
+
+            instructions.Add(CilOpCodes.Stloc, scratch);
+            LoadFieldOwner(owner, path[0].DeclaringType, method, locals, retyper, false);
+
+            // intermediate members have to stay addresses, so the nested path is ldflda-terminated
+            for (var i = 0; i < path.Count - 1; i++)
+                instructions.Add(CilOpCodes.Ldflda, path[i].ToFieldDescriptor());
+
+            instructions.Add(CilOpCodes.Ldloc, scratch);
+            instructions.Add(CilOpCodes.Stfld, targetField.ToFieldDescriptor());
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Loads the owner of a field. <c>stfld</c> and instance calls on a value type need the address of
     /// the owner: a copy of the struct on the stack is not an address, and the address-of is lost on the
     /// ISIL side, so the plain ldloc the generator used to emit fails validation for every struct field
@@ -1099,6 +1262,13 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Stloc, locals[local2]);
                     break;
                 }
+
+                // [byref/object + constant offset] is a member write through a struct pointer
+                if (TryEmitFieldStore(memory, method, locals, retyper, instructions))
+                    break;
+
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory store: " + operand));
+                instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Pop);
                 break;
 

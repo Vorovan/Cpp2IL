@@ -91,6 +91,48 @@ returns the array's element type, else the element type the use site demands (a 
 address of the element), else null, and the null case emits a diagnostic plus a stack-balanced
 placeholder.
 
+### 8. Member access through a struct pointer was thrown away
+il2cpp passes structs as pointers, and the lifter keeps the member access as `[pointer + offset]`. The
+generator only handled a zero offset, so every non-zero offset fell into
+`NoteDecompilerIssue("Unmanaged memory load: …")` and the value became a literal `0` — **259 818** such
+losses in the BLOCKADE corpus (struct fields, `BitWriter` protocol code, protocol packet readers).
+
+`ResolveFieldPath` walks the owner's instance fields (base chain included) and matches the offset; if the
+offset lands inside a value-type field it recurses, so `[b+8]` becomes the path `Impact.X`. Generic
+instance owners go through the existing `GenericInstanceFieldLayout`. Loads emit the `ldfld` chain,
+stores `ldflda` for the intermediate members and `stfld` on the last, and `[structPtr + 0]` read as a
+single value resolves to the struct's first field when the demanded type matches it exactly (a plain
+dereference of the struct stays a dereference).
+
+Stores through a pointer previously vanished silently into a `pop`; they now say so
+(`Unmanaged memory store`), which is why the diagnostic count goes up while real code replaces `X = 0f;`.
+
+```
+// baseline                                                    // plus
+Jet = (int)b;   // +4 "Unmanaged memory load"                 Jet = (int)b;
+X = 0f; Y = 0f; Z = 0f; Ticks = 0;                            X = (float)b.Impact;
+                                                              Y = b.Impact.Y;
+                                                              Z = b.Impact.Z;
+                                                              Ticks = (int)b.Ticks;
+```
+
+### 9. The stack-size fixpoint did not terminate
+`TraverseGraph` overwrote a merge block's incoming stack size whenever a predecessor disagreed, then
+walked on and re-propagated it. On any loop through that merge the two values ping-pong, so the walk
+never settles: `MainGUI::SetBlockTextureTeam` and two BestHTTP methods died with `Stack state not
+settling` at 500 000 blocks, at 5 000 000 blocks, at any cap.
+
+The walk now keeps the first incoming value at a disagreeing merge, records the block, and reports
+`Stack size conflict at N merge block(s); the first incoming value was kept, the output could be wrong!`
+(25 sites in this corpus). Termination follows from each block's incoming state being written once, and
+the visit cap stays as the safety net it was meant to be. Upstream behaviour is available with
+`--ilr-repropagate-merge-state` for A/B.
+
+### 10. `System.Object` slots as placeholders — measured neutral, off by default
+Widening the bridge set of §4 to locals the analysis resolved to exactly `System.Object` moved the
+subset metric from 25 200 to 25 205 type-mismatch comments, i.e. nothing, while turning resolved slots
+into cast sites. It stays behind `--ilr-object-placeholder`, off.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -102,14 +144,18 @@ Full tree (22 894 `.cs`), baseline `e57e5d5` → plus:
 
 | metric | baseline | plus | Δ |
 |---|---|---|---|
-| ILSpy `Expected …, but got …` comments | 555 138 | 414 063 | **−25.4 %** |
-| `Unknown result type` comments | 94 734 | 94 152 | −0.6 % |
-| files carrying IL diagnostics | 9 152 | 9 022 | −130 |
-| decompiled lines | 5 569 722 | 5 423 581 | −146 141 |
+| methods decompiled | 115 037 / 115 040 | **115 040 / 115 040** | 100 %, no stubs |
+| ILSpy `Expected …, but got …` comments | 555 138 | 417 701 | **−24.8 %** |
+| `Unknown result type` comments | 94 734 | 94 279 | −0.5 % |
+| files carrying IL diagnostics | 9 152 | 9 051 | −101 |
+| decompiled lines | 5 569 722 | 5 490 522 | −79 200 |
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
+| `Stack state not settling` | 3 | **0** | −3 |
+| `Unmanaged memory load` placeholders | 259 818 | 232 418 | **−27 400** |
+| `Unmanaged memory store` | 0 (silently popped) | 81 325 | reported, not hidden |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 
-Recovered content, from the 6 bodies that used to be skipped:
+Recovered content, from the bodies that used to be skipped:
 
 | file | baseline | plus |
 |---|---|---|
@@ -117,25 +163,35 @@ Recovered content, from the 6 bodies that used to be skipped:
 | `Assembly-CSharp/GUIManager.cs` (`GUIManager::Init`, 34 KB) | 1 968 | 5 671 |
 | `Assembly-CSharp/Lang.cs` (`Lang::Init`, 58 KB) | 4 012 | 4 269 |
 | `Assembly-CSharp/Client.cs` (`Client::recv_my_data`, 50 KB) | 12 019 | 12 327 |
+| `Assembly-CSharp/MainGUI.cs` (`SetBlockTextureTeam`, stack fixpoint) | `throw new Exception("Decompilation failed: …")` | real method body |
 
 `.maxstack 0` bodies (measured on `Blockade.Client/ApiCore`): 32 → 0.
 
-`NoteDecompilerIssue` calls rise ~1 % (421 890 → 425 753): the guarded array paths and placeholder
-pushes now report what they did instead of silently emitting a `conv.i`.
+`NoteDecompilerIssue` calls rise (421 890 → 477 245) because §7/§8 report what used to be silent: an
+array type that never resolved, a store through a pointer that is still dropped. Fewer hidden losses,
+more visible ones.
 
 Test suite: `Cpp2IL.Core.Tests` 86/86 pass on the fork (upstream suite, unmodified).
 
-## Known limits, unchanged by this fork
+## Known limits and residual noise
 
-- 3 methods still fail with `Stack state not settling` (`MainGUI::SetBlockTextureTeam`,
-  `BestHTTP…DtlsReliableHandshake::SendMessage`, `BestHTTP.Examples.HubWithPreAuthorizationSample::OnConnectButton`).
-  They hit 5 000 001 visited blocks with the raised cap, so the fixpoint in `StackAnalyzer.TraverseGraph`
-  is non-convergent for those graphs, not merely capped. Raising the limit only buys time.
-- Remaining noise after the changes, top classes: `Expected I, but got Obj`, `Expected Obj, but got
-  Unknown`, `Expected VT, but got Ref`. These come from locals the type analysis typed as
-  `System.Object` (a *resolved* type, so the placeholder bridge does not apply) and from
-  struct-by-reference calls. Fixing them means pushing types through `MetadataResolver`, not patching
-  the IL emitter.
+- No method in this corpus is dropped any more: **115 040 / 115 040**. Where the graph is genuinely
+  ambiguous (25 merge sites here), the body carries `Stack size conflict …` or
+  `Method ends with non empty stack …` instead of becoming a stub.
+- The `Unmanaged memory load` set is down 27 400 but not gone (232 418). The remaining shapes are not
+  field accesses: `[vN @ rbp_v1+50]` is a frame slot with no resolved type, `[x+40]` on
+  `Il2CppClass<T>` / `System.Object` is the runtime class/object header, and `[184B5AC18]` is the
+  absolute address of a static field's storage. The last one is resolvable in principle: LibCpp2IL does
+  not expose the image `static-fields data` base or the per-field static offset for metadata v108, so
+  that lookup is a metadata-parsing task, not an IL-generator one.
+- Remaining ILSpy noise after the changes, top classes: `Expected I, but got Obj` (4 362), `Expected
+  Obj, but got Unknown` (4 203), `Expected VT, but got Ref` (3 061). The last one is visible in
+  `AirBomb.Write`: the receiver is a raw pointer computed by `AddByteOffset`, IL2CPP calls the struct
+  method on it, and valid CIL cannot call an instance method on a native int — rendering
+  `((Pos*)ptr)->Write(ref w)` is the honest answer, and forcing a struct copy there would make the
+  callee mutate a copy. The first two come from locals the type analysis resolved to `System.Object`
+  (see §10: widening the bridge there measures neutral) and need type propagation in
+  `MetadataResolver`, not patches to the IL emitter.
 - A `box`/`unbox.any` bridge is a reconstruction of what the slot must have held, not a fact from the
   binary. It is always paired (box in, unbox out) and only on untyped slots, and the C# reads as a
   cast, so the reader can see where it happened.

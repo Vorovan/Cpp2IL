@@ -67,6 +67,9 @@ public class CommandLineArgs
     [Option("ilr-max-block-visit", HelpText = "il_recovery: stack-analyzer give-up threshold in blocks visited. -1 disables the cap. Default 5000000, upstream was 500000.")]
     public int IlRecoveryMaxBlockVisit { get; set; } = 5_000_000;
 
+    [Option("ilr-repropagate-merge-state", HelpText = "il_recovery: re-propagate a merge block's stack size when predecessors disagree (upstream behaviour). The walk then never settles on loops through that merge, and the method is dropped.")]
+    public bool IlRecoveryRepropagateMergeState { get; set; }
+
     [Option("ilr-no-local-retype", HelpText = "il_recovery: do not retype int/pointer-typed locals to the type their use sites demand.")]
     public bool IlRecoveryNoLocalRetype { get; set; }
 
@@ -81,6 +84,9 @@ public class CommandLineArgs
 
     [Option("ilr-no-placeholder-conv", HelpText = "il_recovery: do not box / unbox.any / castclass around locals the type analysis left untyped.")]
     public bool IlRecoveryNoPlaceholderConversions { get; set; }
+
+    [Option("ilr-object-placeholder", HelpText = "il_recovery: also treat locals resolved to System.Object as placeholder slots for the box/unbox bridges. Measured neutral, so it is off by default.")]
+    public bool IlRecoveryObjectPlaceholder { get; set; }
 
     [Option("ilr-no-struct-owner", HelpText = "il_recovery: do not load struct field owners and struct receivers by address.")]
     public bool IlRecoveryNoStructOwnerAddresses { get; set; }

@@ -21,6 +21,11 @@ public class StackAnalyzer
     private Dictionary<Instruction, StackState> _instructionState = [];
 
     /// <summary>
+    /// Blocks whose predecessors demand different stack sizes. The first value seen is kept.
+    /// </summary>
+    private readonly HashSet<Block> _conflictingMerges = [];
+
+    /// <summary>
     /// Max allowed count of blocks to visit (-1 for no limit). Forwards to
     /// <see cref="IlRecoveryOptions.MaxBlockVisitCount"/>; raised well over the upstream 500 000 so deep
     /// state-machine loops converge instead of being dropped.
@@ -41,6 +46,9 @@ public class StackAnalyzer
         analyzer._inComingState = new Dictionary<Block, StackState> { { graph.EntryBlock, new StackState() } };
 
         analyzer.TraverseGraph(graph.EntryBlock);
+
+        if (analyzer._conflictingMerges.Count > 0)
+            method.AddWarning($"Stack size conflict at {analyzer._conflictingMerges.Count} merge block(s); the first incoming value was kept, the output could be wrong!");
 
         // The exit block has no outgoing state if it was never reached (e.g. every path loops or
         // throws). That's fine - just skip the end-of-method stack balance check in that case.
@@ -147,12 +155,21 @@ public class StackAnalyzer
     // Traverse the graph and calculate the stack state for each block and instruction
     private void TraverseGraph(Block initialBlock, int initialVisitedBlockCount = 0)
     {
+        // A stack, i.e. depth-first like the original walk, so the recorded per-instruction states keep
+        // the same order for graphs that converge.
         var blockLevelState = new Stack<(Block, int)>();
         blockLevelState.Push((initialBlock, initialVisitedBlockCount));
+
+        var processedCount = 0;
 
         while (blockLevelState.Count > 0)
         {
             var (block, visitedBlockCount) = blockLevelState.Pop();
+
+            processedCount++;
+
+            if (MaxBlockVisitCount != -1 && processedCount > MaxBlockVisitCount)
+                throw new DecompilerException($"Stack state not settling! ({processedCount} blocks already visited)");
 
             // Copy current state
             var incomingState = _inComingState[block];
@@ -185,27 +202,30 @@ public class StackAnalyzer
 
             visitedBlockCount++;
 
-            if (MaxBlockVisitCount != -1 && visitedBlockCount > MaxBlockVisitCount)
-                throw new DecompilerException($"Stack state not settling! ({visitedBlockCount} blocks already visited)");
-
             // Visit successors
             foreach (var successor in block.Successors)
             {
-                // Already visited
                 if (_inComingState.TryGetValue(successor, out var existingState))
                 {
-                    if (existingState.Size != currentState.Size)
+                    if (existingState.Size == currentState.Size)
+                        continue;
+
+                    if (IlRecoveryOptions.KeepFirstMergeState)
                     {
-                        _inComingState[successor] = currentState.Copy();
-                        blockLevelState.Push((successor, visitedBlockCount + 1));
+                        // Two predecessors demand different stack sizes. Overwriting the value and walking
+                        // on re-propagates it around the loop forever, so keep the first one and report it.
+                        _conflictingMerges.Add(successor);
+                        continue;
                     }
-                }
-                else
-                {
-                    // Set incoming delta and add to queue
+
                     _inComingState[successor] = currentState.Copy();
                     blockLevelState.Push((successor, visitedBlockCount + 1));
+                    continue;
                 }
+
+                // Set incoming delta and add to queue
+                _inComingState[successor] = currentState.Copy();
+                blockLevelState.Push((successor, visitedBlockCount + 1));
             }
         }
     }

@@ -563,11 +563,13 @@ internal static class Program
 
         result.IlRecoveryMaxMethodSizeBytes = options.IlRecoveryMaxMethodSize;
         result.IlRecoveryMaxBlockVisitCount = options.IlRecoveryMaxBlockVisit;
+        result.IlRecoveryKeepFirstMergeState = !options.IlRecoveryRepropagateMergeState;
         result.IlRecoveryRetypeLocals = !options.IlRecoveryNoLocalRetype;
         result.IlRecoveryDereferencePointerLoads = !options.IlRecoveryNoPointerDeref;
         result.IlRecoveryComputeMaxStack = !options.IlRecoveryNoMaxStack;
         result.IlRecoveryRetypeToValueTypes = options.IlRecoveryRetypeValueTypes;
         result.IlRecoveryPlaceholderConversions = !options.IlRecoveryNoPlaceholderConversions;
+        result.IlRecoveryTreatObjectAsPlaceholder = options.IlRecoveryObjectPlaceholder;
         result.IlRecoveryStructOwnerAddresses = !options.IlRecoveryNoStructOwnerAddresses;
         ApplyIlRecoveryOptions(result);
 
@@ -615,14 +617,16 @@ internal static class Program
     {
         IlRecoveryOptions.MaxMethodSizeBytes = args.IlRecoveryMaxMethodSizeBytes;
         IlRecoveryOptions.MaxBlockVisitCount = args.IlRecoveryMaxBlockVisitCount;
+        IlRecoveryOptions.KeepFirstMergeState = args.IlRecoveryKeepFirstMergeState;
         IlRecoveryOptions.RetypeLocalsFromUseSites = args.IlRecoveryRetypeLocals;
         IlRecoveryOptions.DereferencePointerLoads = args.IlRecoveryDereferencePointerLoads;
         IlRecoveryOptions.ComputeMaxStack = args.IlRecoveryComputeMaxStack;
         IlRecoveryOptions.RetypeToValueTypes = args.IlRecoveryRetypeToValueTypes;
         IlRecoveryOptions.InsertPlaceholderConversions = args.IlRecoveryPlaceholderConversions;
+        IlRecoveryOptions.TreatObjectAsPlaceholder = args.IlRecoveryTreatObjectAsPlaceholder;
         IlRecoveryOptions.StructOwnerAddresses = args.IlRecoveryStructOwnerAddresses;
 
-        Logger.VerboseNewline($"il_recovery tuning: maxMethodSize={IlRecoveryOptions.MaxMethodSizeBytes}, maxBlockVisit={IlRecoveryOptions.MaxBlockVisitCount}, retypeLocals={IlRecoveryOptions.RetypeLocalsFromUseSites}, retypeToValueTypes={IlRecoveryOptions.RetypeToValueTypes}, placeholderConversions={IlRecoveryOptions.InsertPlaceholderConversions}, structOwnerAddresses={IlRecoveryOptions.StructOwnerAddresses}, pointerDeref={IlRecoveryOptions.DereferencePointerLoads}, computeMaxStack={IlRecoveryOptions.ComputeMaxStack}", "Program");
+        Logger.VerboseNewline($"il_recovery tuning: maxMethodSize={IlRecoveryOptions.MaxMethodSizeBytes}, maxBlockVisit={IlRecoveryOptions.MaxBlockVisitCount}, retypeLocals={IlRecoveryOptions.RetypeLocalsFromUseSites}, retypeToValueTypes={IlRecoveryOptions.RetypeToValueTypes}, placeholderConversions={IlRecoveryOptions.InsertPlaceholderConversions}, objectAsPlaceholder={IlRecoveryOptions.TreatObjectAsPlaceholder}, structOwnerAddresses={IlRecoveryOptions.StructOwnerAddresses}, pointerDeref={IlRecoveryOptions.DereferencePointerLoads}, computeMaxStack={IlRecoveryOptions.ComputeMaxStack}", "Program");
     }
 
     public static int Main(string[] args)

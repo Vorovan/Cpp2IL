@@ -24,6 +24,14 @@ public static class IlRecoveryOptions
     public static int MaxMethodSizeBytes = 500_000;
 
     /// <summary>
+    /// The stack-size fixpoint overwrote a merge block's incoming size whenever a predecessor disagreed,
+    /// then walked on and re-propagated it, so any loop through that merge never settled (methods died with
+    /// "Stack state not settling" no matter how high the cap went). Keeping the first value makes the walk
+    /// terminate; the conflict is reported as a method warning.
+    /// </summary>
+    public static bool KeepFirstMergeState = true;
+
+    /// <summary>
     /// Give-up threshold of the block-stack fixpoint (upstream 500 000 blocks visited).
     /// -1 disables the cap.
     /// </summary>
@@ -62,6 +70,13 @@ public static class IlRecoveryOptions
     /// castclass on the load.
     /// </summary>
     public static bool InsertPlaceholderConversions = true;
+
+    /// <summary>
+    /// Also treat locals the type analysis resolved to exactly <c>System.Object</c> as placeholder slots.
+    /// Measured neutral on a Unity 6 x64 corpus (type-mismatch comments 25 200 → 25 205 on the A/B subset),
+    /// and a bridge into a genuinely object-typed slot is a fabricated cast, so this stays off by default.
+    /// </summary>
+    public static bool TreatObjectAsPlaceholder = false;
 
     /// <summary>
     /// Also retype size-typed locals to value types. Off by default: a local initialized from a constant
@@ -214,7 +229,7 @@ public sealed class LocalRetyper(MethodAnalysisContext method)
             return;
 
         // Only the untyped slots (declared object) need a bridge; a typed slot knows what it holds
-        if (local.Type is not null || local.IsThis)
+        if (!IsPlaceholderSlot(local))
             return;
 
         if (!storedType.IsValueType || storedType.FullName == "System.Void")
@@ -232,7 +247,7 @@ public sealed class LocalRetyper(MethodAnalysisContext method)
         if (!IlRecoveryOptions.InsertPlaceholderConversions || demandedType is null)
             return;
 
-        if (local.Type is not null || local.IsThis)
+        if (!IsPlaceholderSlot(local))
             return;
 
         if (!IlRecoveryTypes.IsIlLocalType(demandedType))
@@ -247,6 +262,15 @@ public sealed class LocalRetyper(MethodAnalysisContext method)
         else if (demandedType.FullName != "System.Object")
             instructions.Add(new CilInstruction(CilOpCodes.Castclass, bridgeType));
     }
+
+    /// <summary>
+    /// A slot that stands for "some managed value of unknown shape": nothing resolved (declared object),
+    /// or resolved to nothing more specific than object. Never <c>this</c>: its type comes from the signature.
+    /// </summary>
+    private static bool IsPlaceholderSlot(LocalVariable local) =>
+        !local.IsThis
+        && (local.Type is null
+            || (IlRecoveryOptions.TreatObjectAsPlaceholder && local.Type.FullName == "System.Object"));
 
     /// <summary>
     /// Managed token for a bridge conversion, or null when the context has no managed counterpart. The

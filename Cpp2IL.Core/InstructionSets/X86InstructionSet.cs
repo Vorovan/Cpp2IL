@@ -7,6 +7,7 @@ using Cpp2IL.Core.Il2CppApiFunctions;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
 using Iced.Intel;
+using LibCpp2IL;
 using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.InstructionSets;
@@ -629,20 +630,27 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                 var target = instruction.NearBranchTarget;
 
+                // A trampoline's own address is not a method entry, so follow its jump before deciding the
+                // call is unmanaged. Resolving here, at lift time, keeps the managed calling convention -
+                // patching the target afterwards would leave unmanaged arguments behind.
+                var callTarget = context.AppContext.MethodsByAddress.ContainsKey(target)
+                    ? target
+                    : ResolveThunkTarget(context.AppContext, target) ?? target;
+
                 if (instruction.Op0Kind == OpKind.Register || instruction.Op0Kind == OpKind.Memory)
                 {
                     AddIndirectCall(instruction);
                 }
-                else if (context.AppContext.MethodsByAddress.TryGetValue(target, out var possibleMethods))
+                else if (context.AppContext.MethodsByAddress.TryGetValue(callTarget, out var possibleMethods))
                 {
                     if (possibleMethods.Count == 1)
                     {
                         ISIL.Instruction call;
 
                         if (possibleMethods[0].IsVoid)
-                            call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(target));
+                            call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(callTarget));
                         else
-                            call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(possibleMethods[0]));
+                            call = Add(instruction.IP, ISIL.OpCode.Call, Imm(callTarget), CallingConventions.ReturnRegister(possibleMethods[0]));
 
                         call.AddOperands(CallingConventions.ResolveForManaged(possibleMethods[0]));
                         call.ImplicitDefinition = ReturnRegisterClobberedBy(possibleMethods[0]);
@@ -670,9 +678,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                         ISIL.Instruction call;
 
                         if (ctx.IsVoid)
-                            call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(target));
+                            call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(callTarget));
                         else
-                            call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(ctx));
+                            call = Add(instruction.IP, ISIL.OpCode.Call, Imm(callTarget), CallingConventions.ReturnRegister(ctx));
 
                         call.AddOperands(CallingConventions.ResolveForManaged(ctx));
                         call.ImplicitDefinition = ReturnRegisterClobberedBy(ctx);
@@ -1173,5 +1181,55 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
         //Only addend
         return new ISIL.MemoryOperand(addend: (long)instruction.MemoryDisplacement64);
+    }
+
+    /// <summary>
+    /// Follows a direct jump chain (E9 rel32 / EB rel8) to the entry a trampoline really calls. Returns null
+    /// when the address is not a trampoline at all, so an ordinary unmanaged call is left untouched.
+    /// </summary>
+    private static ulong? ResolveThunkTarget(ApplicationAnalysisContext context, ulong address)
+    {
+        var binary = context.Binary;
+
+        for (var hop = 0; hop < 4; hop++)
+        {
+            long raw;
+
+            try
+            {
+                raw = binary.MapVirtualAddressToRaw(address, false);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+
+            if (raw < 1)
+                return null;
+
+            var opCode = binary.GetByteAtRawAddress((ulong)raw);
+            ulong next;
+
+            if (opCode == 0xE9 && raw + 5 <= binary.RawLength)
+                next = (ulong)((long)address + 5 + ReadInt32LittleEndian(binary, raw + 1));
+            else if (opCode == 0xEB && raw + 2 <= binary.RawLength)
+                next = (ulong)((long)address + 2 + (sbyte)binary.GetByteAtRawAddress((ulong)(raw + 1)));
+            else
+                return hop == 0 ? null : address;
+
+            address = next;
+        }
+
+        return address;
+    }
+
+    private static int ReadInt32LittleEndian(Il2CppBinary binary, long rawOffset)
+    {
+        var value = 0;
+
+        for (var i = 3; i >= 0; i--)
+            value = (value << 8) | binary.GetByteAtRawAddress((ulong)(rawOffset + i));
+
+        return value;
     }
 }

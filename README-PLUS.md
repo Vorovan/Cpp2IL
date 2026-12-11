@@ -313,6 +313,29 @@ Full tree: `Unmanaged memory load` 123 281 → 89 889, `Il2CppClass` metadata re
 `Expected …` comments 318 360 → 239 112, decompiled lines 5 308 535 → 5 071 001. In `LocalMatch.cs` alone
 the unmanaged placeholders go 810 → 410.
 
+### 20. "Method not found" is native code, and trampolines are only a quarter of it
+The largest remaining diagnostic is `Method not found @0x…`: 115 766 sites over 1 582 distinct
+addresses, every one of them inside the image's `.text`. Two sub-shapes, measured by reading the bytes at
+each address:
+
+| shape | sites |
+|---|---|
+| a direct jump (`E9`/`EB`) into the image — a trampoline | 29 241 (25 %) |
+| the start of a function body (prologue bytes) | 86 525 (75 %) |
+
+Trampolines were worth fixing, and in the right place: the x86 lifter marks a call unmanaged when the
+target is not in `MethodsByAddress`, so a trampoline's own address loses the managed calling convention.
+Following the jump chain *at lift time* keeps that convention, where patching the target later in
+`MetadataResolver` could not — the arguments would stay unmanaged. Implemented in
+`X86InstructionSet.ResolveThunkTarget` (E9 rel32 / EB rel8, up to 4 hops).
+
+Effect: 115 766 → 115 309 sites, i.e. **457**. Small, because the chains do not end in managed methods:
+`0x1802F2A80` (15 782 sites) jumps to `0x18033E850`, which is also not a method entry. Neither address is
+a PE export — the image's export table holds a single function — so these are native helpers with no
+symbol in the shipped file, and there is nothing to name them with.
+
+Kept anyway: it is correct, it costs nothing, and it is the only part of this bucket that is resolvable.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -320,22 +343,23 @@ Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `Gam
 ilspycmd 11.2.0.10050, fixed reference set, both sides of every A/B. Harness:
 `tools/ab_il_recovery.sh`, full-tree metrics: `scripts/metrics.sh`.
 
-Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `b27c8db`:
+Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `b27c8db` + §20:
 
 | metric | baseline | plus | Δ |
 |---|---|---|---|
 | methods decompiled | 115 037 / 115 040 | **115 040 / 115 040** | 100 %, no stubs |
-| ILSpy `Expected …, but got …` comments | 555 138 | **239 112** | **−56.9 %** |
-| `Unknown result type` comments | 94 734 | **21 320** | **−77.5 %** |
+| ILSpy `Expected …, but got …` comments | 555 138 | **238 964** | **−56.9 %** |
+| `Unknown result type` comments | 94 734 | **21 300** | **−77.5 %** |
 | files carrying IL diagnostics | 9 152 | 8 875 | −277 |
-| decompiled lines | 5 569 722 | 5 071 001 | −498 721 |
+| decompiled lines | 5 569 722 | 5 070 418 | −499 304 |
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
 | `Stack state not settling` | 3 | **0** | −3 |
-| `Unmanaged memory load` placeholders | 259 818 | 89 889 | **−169 929** |
+| `Unmanaged memory load` placeholders | 259 818 | 89 841 | **−169 977** |
 | … of which named as runtime metadata / image data | 0 | 45 719 + 14 777 | see §13, §17 |
 | static field accesses resolved by name | 0 | **41 574** | see §19 |
+| `Method not found` (native code, no symbol) | — | 115 309 | see §20 |
 | `Unmanaged memory store` | 0 (silently popped) | 67 988 | reported, not hidden |
-| `NoteDecompilerIssue` calls | 421 890 | 388 826 | −33 064 |
+| `NoteDecompilerIssue` calls | 421 890 | 388 291 | −33 599 |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 
 On the fixed A/B subset (1 105 files) the same comparison: 35 634 → 19 914 `Expected …` comments (−44.1 %).

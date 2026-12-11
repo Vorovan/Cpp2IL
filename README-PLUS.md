@@ -280,6 +280,39 @@ artifact carries no symbol, and from phi chains seeded by nothing. Pointer chain
 exactly what `Unmanaged memory load` should describe — so the label is right and the information needed
 to type those bases is not in the file. Nothing was changed.
 
+### 19. Static field access, resolved on evidence instead of a hardcoded offset
+A static field read is two steps: load the class's static block (`[class + staticFieldsOffset]`), then
+the field through it. Cpp2IL seeds the block pointer only at the offset it hardcodes for 64-bit, 0xB8.
+In this corpus that seed fires **zero** times over 115 040 methods: 0xB8 appears 6 times in the output,
+while a typed class pointer is read at 0x98 **37 973** times. The static block is somewhere else in this
+il2cpp build, so every static field access fell through to an unresolved placeholder.
+
+Guessing an offset would be the wrong fix - if 0x98 were, say, `typeDefinition`, the block pointer would
+be typed wrong and field names would come out wrong. So the pointer is typed only when there is evidence:
+
+- the method must use that pointer at offsets that are **all** static fields of that same class. One
+  matching offset proves nothing, because an instance pointer is read at small offsets too;
+- offsets already known to be metadata reads (0x40, 0x50, 0x5C, 0xB0, 0xB8, 0xC0, 0xE0, 0x12A, 0x132,
+  0x133, 0x138) are excluded, so a metadata read is never mistaken for a block.
+
+Measured with a probe (removed): 42 000 candidate accesses, **41 574 resolved (99 %)**, 426 unresolved on
+base-type and generic-inheritance chains. The loose variant that accepted a single match was measured and
+rejected: 7 657 candidates stayed unresolved at offsets 0x4 and 0x8, i.e. instance pointers mislabelled
+as static blocks.
+
+The content that comes back is ordinary game code:
+
+```
+// baseline: LocalMatch declares 'private static readonly float HoleFor;' and never reads it
+// plus
+if (HoleFor > num9) { … }
+float num5 = num4 - HoleFor;
+```
+
+Full tree: `Unmanaged memory load` 123 281 → 89 889, `Il2CppClass` metadata reads 89 556 → 45 719,
+`Expected …` comments 318 360 → 239 112, decompiled lines 5 308 535 → 5 071 001. In `LocalMatch.cs` alone
+the unmanaged placeholders go 810 → 410.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -287,20 +320,22 @@ Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `Gam
 ilspycmd 11.2.0.10050, fixed reference set, both sides of every A/B. Harness:
 `tools/ab_il_recovery.sh`, full-tree metrics: `scripts/metrics.sh`.
 
-Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `078e603`:
+Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `b27c8db`:
 
 | metric | baseline | plus | Δ |
 |---|---|---|---|
 | methods decompiled | 115 037 / 115 040 | **115 040 / 115 040** | 100 %, no stubs |
-| ILSpy `Expected …, but got …` comments | 555 138 | **318 384** | **−42.6 %** |
-| `Unknown result type` comments | 94 734 | **21 485** | **−77.3 %** |
-| files carrying IL diagnostics | 9 152 | 9 005 | −147 |
-| decompiled lines | 5 569 722 | 5 308 616 | −261 106 |
+| ILSpy `Expected …, but got …` comments | 555 138 | **239 112** | **−56.9 %** |
+| `Unknown result type` comments | 94 734 | **21 320** | **−77.5 %** |
+| files carrying IL diagnostics | 9 152 | 8 875 | −277 |
+| decompiled lines | 5 569 722 | 5 071 001 | −498 721 |
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
 | `Stack state not settling` | 3 | **0** | −3 |
-| `Unmanaged memory load` placeholders | 259 818 | 123 281 | **−136 537** |
-| … of which named as runtime metadata / image data | 0 | 89 556 + 14 777 (+1 outside image) | see §13, §17 |
-| `Unmanaged memory store` | 0 (silently popped) | 81 064 | reported, not hidden |
+| `Unmanaged memory load` placeholders | 259 818 | 89 889 | **−169 929** |
+| … of which named as runtime metadata / image data | 0 | 45 719 + 14 777 | see §13, §17 |
+| static field accesses resolved by name | 0 | **41 574** | see §19 |
+| `Unmanaged memory store` | 0 (silently popped) | 67 988 | reported, not hidden |
+| `NoteDecompilerIssue` calls | 421 890 | 388 826 | −33 064 |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 
 On the fixed A/B subset (1 105 files) the same comparison: 35 634 → 19 914 `Expected …` comments (−44.1 %).

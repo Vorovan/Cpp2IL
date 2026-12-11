@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -261,6 +262,7 @@ public static class LocalVariables
             changed |= MetadataResolver.ResolveFieldOffsets(method);
             changed |= RgctxResolver.Run(method);
             changed |= PropagateStaticFieldStorage(method);
+            changed |= PropagateStaticFieldAccessEvidence(method);
             changed |= TypeAddressedLocals(method);
             changed |= PropagateTypesOnce(method);
         }
@@ -381,6 +383,66 @@ public static class LocalVariables
 
         local.Type = type;
         return true;
+    }
+
+    // Offsets Cpp2IL already knows are metadata reads rather than the static block, so an access through
+    // one of them is never mistaken for a static field load.
+    private static readonly HashSet<long> KnownMetadataOffsets =
+    [
+        0x40, 0x50, 0x5C, 0xB0, 0xB8, 0xC0, 0xE0, 0x12A, 0x132, 0x133, 0x138
+    ];
+
+    // A static field access reads the class's static block first ([class + staticFieldsOffset]) and then
+    // the field through it. That offset differs between il2cpp builds - in this corpus 0xB8 occurs 6 times
+    // while 0x98 occurs 37973 - so instead of trusting a hardcoded value, the block pointer is typed only
+    // when the method actually uses it at an offset that is a static field of that same class.
+    private static bool PropagateStaticFieldAccessEvidence(MethodAnalysisContext method)
+    {
+        var usedThrough = new Dictionary<LocalVariable, HashSet<long>>();
+
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var operand in instruction.Operands)
+        {
+            if (operand is not MemoryOperand { Index: null, Scale: 0, Base: LocalVariable block } access)
+                continue;
+
+            if (!usedThrough.TryGetValue(block, out var offsets))
+                usedThrough[block] = offsets = [];
+
+            offsets.Add(access.Addend);
+        }
+
+        var changed = false;
+
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Move,
+                    Operands: [LocalVariable { Type: null } destination,
+                        MemoryOperand { Index: null, Scale: 0, Addend: var loadAddend,
+                            Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } owner } } }] })
+                continue;
+
+            if (KnownMetadataOffsets.Contains(loadAddend)
+                || !usedThrough.TryGetValue(destination, out var usedOffsets))
+                continue;
+
+            // Every offset the method uses through this pointer has to be a static field of the owner:
+            // one match proves nothing, since an instance pointer is read at small offsets too.
+            var staticOffsets = owner.Fields
+                .Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0)
+                .Select(f => (long?)f.BackingData?.FieldOffset)
+                .Where(o => o.HasValue)
+                .Select(o => o!.Value)
+                .ToHashSet();
+
+            if (staticOffsets.Count == 0 || !usedOffsets.All(staticOffsets.Contains))
+                continue;
+
+            destination.Type = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+            changed = true;
+        }
+
+        return changed;
     }
 
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method)

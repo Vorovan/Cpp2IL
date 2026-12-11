@@ -396,6 +396,27 @@ scope, which surfaces mismatches that were previously hidden behind a placeholde
 What does not resolve: the 5 158 `[vN @ reg]` calls with no class type at all, open generic parameters
 (`<accountIds>j__TPar>`), and slots past the type's vtable count.
 
+### 24. Two more dead ends, measured rather than assumed
+
+**`sqrt` cannot be emitted.** `sqrtsd`/`sqrtss` (355 sites) were implemented end to end — a new
+`OpCode.Sqrt`, its destination/source switches, the lifter cases — and then hit the wall at emission:
+AsmResolver 6.0.0-rc.1 has no `Sqrt` opcode at all. The string heap of `AsmResolver.PE.dll` contains
+`Conv_R8`, `Neg`, `Div_Un` and no `Sqrt`/`SquareRoot`/`Sqr`, and there is no `OpCodeKind`/`Unary` to build
+one by hand. Reverted; the alternatives (a `System.Math.Sqrt` member reference, or a hand-built opcode)
+would add an external dependency to the generated assemblies for 355 sites.
+
+**Frame slots are not convertible safely.** The ~28 000 `[vN @ rsp±K]` / `[vN @ rbp_vN±K]` accesses look
+like the biggest remaining family, and the tempting fix — map each offset to a synthetic local — is wrong
+in two ways that no metric would reveal:
+
+- positive offsets (`[rsp+8]`, `[rsp+10]`, 2 454 stores) are the *caller's* frame: argument slots a later
+  `call` reads from the stack. Putting them in a local changes what the callee sees;
+- `rsp` moves inside a method, so the same `(rsp, K)` pair denotes different slots at different points. A
+  per-method offset→local map would merge distinct slots and silently read the wrong value.
+
+A conversion that is wrong does not show up as a metric — it shows up as wrong code — so it is not worth
+doing without a frame model, which is the same missing piece as §15.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`

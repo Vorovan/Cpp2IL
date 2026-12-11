@@ -250,6 +250,36 @@ Full tree: 10 577 loads + 4 200 stores relabelled, 619 float / 8 double / 14 150
 1 site outside the image, and **0** "static field storage" labels left. The mismatch metrics are
 unchanged (318 360 / 21 485), which is the check that this was labelling and not code generation.
 
+### 18. Where the untyped memory bases come from (census, negative result)
+§14 closed the generator-side idea. The analysis-side one was measured instead of assumed: a census at
+the end of the type-propagation fixpoint counts every local that stays untyped while being used as a
+memory base, and asks where its type should have come from (114 000 methods sampled):
+
+| | sites |
+|---|---|
+| untyped bases (unique locals) | 98 961 |
+| parameters / `this` | **0** — already typed |
+| defined by another memory operand (chain members) | 69 467 (70 %) |
+| copied from an untyped local | 13 954 |
+| phi / other | 9 521 |
+| defined by a call | 5 342 |
+| copied from a typed local | 653 |
+| never defined | 28 |
+
+So there are roughly 15 500 *roots* and about 83 000 chain members hanging off them. The call rule is
+not the problem: of 5 342 call-defined bases only **10** are resolved calls whose result stayed untyped.
+The other 5 333 are unresolved targets — 4 166 of them an immediate address, 4 149 of those inside
+GameAssembly, and only **17** resolvable to a PE export (`il2cpp_class_get_static_field_data`). The rest
+are 1 167 non-immediate targets and 9 521 phi-rooted chains with no typed input.
+
+The 653 "copied from a typed local" are not a gap either: the census sees only the last write to a
+local, and `PropagateMove` already types local→local copies.
+
+What this says: the missing type comes from calls into the image's native code, for which the shipped
+artifact carries no symbol, and from phi chains seeded by nothing. Pointer chains over native buffers are
+exactly what `Unmanaged memory load` should describe — so the label is right and the information needed
+to type those bases is not in the file. Nothing was changed.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -300,7 +330,9 @@ Test suite: `Cpp2IL.Core.Tests` 86/86 pass on the fork (upstream suite, unmodifi
   `Method ends with non empty stack …` instead of becoming a stub.
 - The 123 281 remaining "unmanaged" accesses are not field accesses. The largest group is a base local
   with no type (72 486); typing those needs the analysis layer — retyping them in the generator measures
-  as exactly 0 (§14). Frame slots relative to `rbp` (18 819) need a frame layout ISIL does not record
+  as exactly 0 (§14), and a census of where those bases should get their type from says the roots are
+  unresolved calls into native code with no symbols in the file, plus phi chains (§18). Frame slots
+  relative to `rbp` (18 819) need a frame layout ISIL does not record
   (extending `ResolveFrameAliases` to local bases registered 0 aliases across 5 296 methods, so that
   code was dropped; and only 715 of the 5 197 methods that use `rbp` as a base ever contain
   `mov rbp, rsp`, all of them at the entry block — see §15). The runtime-metadata (89 556) and

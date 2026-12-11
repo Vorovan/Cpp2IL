@@ -179,6 +179,26 @@ That is the largest single noise reduction of the fork: full-tree `Expected …`
 The asymmetry was only visible as a delta: the first cut removed the `Unknown` family while adding 6 330
 `Expected Obj, but got I4`, and that is what pointed at the unboxed value returning to a slot unboxed.
 
+### 13. An unresolved memory access should say what it touches
+`Unmanaged memory load: [x @ rdx (Il2CppClass<System.Object[]>)+40]` reads as unmanaged data. It is not:
+il2cpp reads its own class / method metadata through the same pointer + offset shape, and static fields
+are read through an absolute address. Reporting-only change - the diagnostic now names the case:
+
+```
+il2cpp runtime metadata load: Il2CppClass<System.Object[]> +0x40
+Static field storage load at 0x184B5AC18 (not resolved to a field)
+```
+
+Full tree: the "unmanaged" bucket 222 247 -> 123 281, with 89 556 and 14 778 sites moved into the two
+named buckets. The total diagnostic count is unchanged - this is about what a reader learns from it.
+
+### 14. Untyped locals cannot be retyped at the generator (negative result)
+The largest remaining memory group is accesses through locals with no type at all (72 486 sites). The
+obvious move - let `LocalRetyper.Apply` type a local whose `Type` is null, using the same use-site
+evidence it already uses for size-typed locals - was implemented and measured: **0 diagnostics changed**.
+Those locals never appear as plain operands in typed positions; they appear only as memory bases, where
+the retyper has no demand to read. Typing them needs the analysis layer (see Known limits). Removed.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -186,7 +206,7 @@ Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `Gam
 ilspycmd 11.2.0.10050, fixed reference set, both sides of every A/B. Harness:
 `tools/ab_il_recovery.sh`, full-tree metrics: `scripts/metrics.sh`.
 
-Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `8ddc589`:
+Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `078e603`:
 
 | metric | baseline | plus | Δ |
 |---|---|---|---|
@@ -197,7 +217,8 @@ Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `8ddc589`:
 | decompiled lines | 5 569 722 | 5 308 616 | −261 106 |
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
 | `Stack state not settling` | 3 | **0** | −3 |
-| `Unmanaged memory load` placeholders | 259 818 | 222 247 | **−37 571** |
+| `Unmanaged memory load` placeholders | 259 818 | 123 281 | **−136 537** |
+| … of which named as runtime metadata / static storage | 0 | 89 556 + 14 778 | see §13 |
 | `Unmanaged memory store` | 0 (silently popped) | 81 064 | reported, not hidden |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 
@@ -226,15 +247,13 @@ Test suite: `Cpp2IL.Core.Tests` 86/86 pass on the fork (upstream suite, unmodifi
 - No method in this corpus is dropped any more: **115 040 / 115 040**. Where the graph is genuinely
   ambiguous (25 merge sites here), the body carries `Stack size conflict …` or
   `Method ends with non empty stack …` instead of becoming a stub.
-- The `Unmanaged memory load` set is down 37 571 but not gone (222 247). The remaining shapes are not
-  field accesses: `[vN @ rbp_v1+100]` (18 819) is relative to `rbp`, which the lifter never assigns from
-  `rsp`, so making them frame slots needs a frame layout that ISIL does not record — measured: extending
-  `ResolveFrameAliases` to local bases registered 0 aliases across 5 296 methods, so that code was
-  dropped again rather than kept; `[x+40]` on `Il2CppClass<T>` / `Il2CppMethodInfo` (82 268) is runtime
-  class / method metadata; and `[184B5AC18]` (10 544) is the absolute address of a static field's
-  storage. The last one is resolvable in principle: LibCpp2IL does not expose the image
-  `static-fields data` base or the per-field static offset for metadata v108, so that lookup is a
-  metadata-parsing task, not an IL-generator one.
+- The 123 281 remaining "unmanaged" accesses are not field accesses. The largest group is a base local
+  with no type (72 486); typing those needs the analysis layer — retyping them in the generator measures
+  as exactly 0 (§14). Frame slots relative to `rbp` (18 819) need a frame layout ISIL does not record
+  (extending `ResolveFrameAliases` to local bases registered 0 aliases across 5 296 methods, so that
+  code was dropped). The runtime-metadata (89 556) and static-storage (14 778) reads are named per §13;
+  resolving them is a LibCpp2IL task — it does not expose the image `static-fields data` base or the
+  per-field static offset for metadata v108.
 - Remaining ILSpy noise after the changes, top classes on the A/B subset: `Expected I, but got Obj`
   (4 363), `Expected VT, but got Ref` (3 061), `Expected Obj, but got I` (2 459). The middle one is
   visible in `AirBomb.Write`: the receiver is a raw pointer computed by `AddByteOffset`, IL2CPP calls

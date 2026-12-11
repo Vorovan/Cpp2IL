@@ -336,6 +336,44 @@ symbol in the shipped file, and there is nothing to name them with.
 
 Kept anyway: it is correct, it costs nothing, and it is the only part of this bucket that is resolvable.
 
+### 21. The unimplemented-instruction family: scalar doubles and numeric conversions
+`Not implemented instruction` was 9 701 sites over 1 199 distinct instructions, and the x86 lifter simply
+had no case for most of them. Two families were implementable with what ISIL already expresses:
+
+- **scalar double arithmetic** — `addsd`, `subsd`, `mulsd`, `divsd` (and the VEX forms) now reuse the
+  `*ss` cases, with the constant-reader told to read 8 bytes instead of 4;
+- **float comparisons** — `comisd`, `ucomisd` join `comiss`/`ucomiss`.
+
+Conversions needed a new ISIL op, because no existing one carries a destination type:
+`OpCode.Convert` takes the source as operand 1 and the destination type as operand 2, and the generator
+picks `conv.r8` / `conv.r4` / `conv.i4` / `conv.i8` / `conv.u4` from it. Mapped: `cvtsi2sd`, `cvtsi2ss`,
+`cvtss2sd`, `cvtsd2ss` (float/double), `cvttss2si`, `cvtss2si` (int32), `cvttsd2si`, `cvtsd2si` (int64).
+
+`cvttsd2si` had been sitting in a group that renders it as a plain move, which drops the truncation; it
+moved to the converting path.
+
+Result: `Not implemented instruction` 9 701 → **4 205** (−57 %), and the code shows the arithmetic that
+was missing:
+
+```
+double num3 = (double)obj4 + (double)obj5;
+float num = (float)(double)(int)matchClock.SimHz__BackingField;
+```
+
+What is left in that family is not implementable faithfully: `addps`/`mulps`/`subps` (1 505 sites) are
+packed 4-lane operations and ISIL has no vector type, so mapping them to a scalar op would invent
+semantics; `sqrtsd`/`sqrtss` (355) and `psrldq` (225) have no ISIL op either.
+
+### 22. Lost jump targets leave the method (negative result)
+`Invalid instruction: … Jump target not found in method` was 4 000 notes. The lift decodes the method's
+bytes linearly, so a target missing from that list means the branch leaves the method. Measured where the
+targets actually go (probe, removed): of ~6 500 misses, **6 499 are outside the method's bytes** —
+5 963 far past the end, 536 within 64 bytes of it, 0 before the start, and exactly **1** inside the method
+but not at a decoded boundary. So this is not a truncated-range or decoder-desync bug.
+
+Only **329** of those targets are managed method entries, so a tail-call fix would recover 5 % of them;
+the rest is native code, the same wall as §20.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -343,23 +381,22 @@ Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `Gam
 ilspycmd 11.2.0.10050, fixed reference set, both sides of every A/B. Harness:
 `tools/ab_il_recovery.sh`, full-tree metrics: `scripts/metrics.sh`.
 
-Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `b27c8db` + §20:
+Full tree (22 894 `.cs`), baseline `e57e5d5` → plus (this branch):
 
 | metric | baseline | plus | Δ |
 |---|---|---|---|
 | methods decompiled | 115 037 / 115 040 | **115 040 / 115 040** | 100 %, no stubs |
-| ILSpy `Expected …, but got …` comments | 555 138 | **238 964** | **−56.9 %** |
-| `Unknown result type` comments | 94 734 | **21 300** | **−77.5 %** |
-| files carrying IL diagnostics | 9 152 | 8 875 | −277 |
-| decompiled lines | 5 569 722 | 5 070 418 | −499 304 |
+| ILSpy `Expected …, but got …` comments | 555 138 | **238 284** | **−57.1 %** |
+| `Unknown result type` comments | 94 734 | **21 169** | **−77.7 %** |
+| files carrying IL diagnostics | 9 152 | 8 876 | −276 |
+| decompiled lines | 5 569 722 | 5 069 703 | −500 019 |
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
 | `Stack state not settling` | 3 | **0** | −3 |
 | `Unmanaged memory load` placeholders | 259 818 | 89 841 | **−169 977** |
-| … of which named as runtime metadata / image data | 0 | 45 719 + 14 777 | see §13, §17 |
 | static field accesses resolved by name | 0 | **41 574** | see §19 |
-| `Method not found` (native code, no symbol) | — | 115 309 | see §20 |
-| `Unmanaged memory store` | 0 (silently popped) | 67 988 | reported, not hidden |
-| `NoteDecompilerIssue` calls | 421 890 | 388 291 | −33 599 |
+| `Not implemented instruction` | — | **4 205** | was 9 701, see §21 |
+| `Method not found` (native code, no symbol) | — | 115 309 | see §20, §22 |
+| `NoteDecompilerIssue` calls | 421 890 | 382 466 | −39 424 |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 
 On the fixed A/B subset (1 105 files) the same comparison: 35 634 → 19 914 `Expected …` comments (−44.1 %).

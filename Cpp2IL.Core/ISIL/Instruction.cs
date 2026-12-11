@@ -111,6 +111,7 @@ public class Instruction : IOperand
             case OpCode.CheckNotEqual:
             case OpCode.CheckGreaterOrEqual:
             case OpCode.CheckLessOrEqual:
+            case OpCode.Convert:
             case OpCode.Newobj:
             case OpCode.Box:
                 if (newDestination != null)
@@ -151,6 +152,7 @@ public class Instruction : IOperand
         {
             OpCode.Move or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
+                or OpCode.Convert
                 or OpCode.Newobj
                 => [_operands[1]],
 

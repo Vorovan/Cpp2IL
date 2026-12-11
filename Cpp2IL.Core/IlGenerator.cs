@@ -590,6 +590,25 @@ public static class IlGenerator
                         : arithmeticType);
                 break;
 
+            case OpCode.Convert:
+                LoadOperand(instruction.Operands[1], method, locals, writeLine, null, retyper);
+
+                // the destination type travels with the instruction, so the generator picks conv.* by it
+                var convertTarget = instruction.Operands.Count > 2 ? instruction.Operands[2] as TypeAnalysisContext : null;
+
+                instructions.Add(convertTarget?.FullName switch
+                {
+                    "System.Double" => CilOpCodes.Conv_R8,
+                    "System.Single" => CilOpCodes.Conv_R4,
+                    "System.Int64" => CilOpCodes.Conv_I8,
+                    "System.UInt64" => CilOpCodes.Conv_U8,
+                    "System.UInt32" => CilOpCodes.Conv_U4,
+                    _ => CilOpCodes.Conv_I4,
+                });
+
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper, convertTarget);
+                break;
+
             case OpCode.Not:
             case OpCode.Negate:
                 LoadOperand(instruction.Operands[1], method, locals, writeLine, ArithmeticOperandType(instruction, context), retyper);

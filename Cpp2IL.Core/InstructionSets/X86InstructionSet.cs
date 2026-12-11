@@ -242,7 +242,6 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Cvtps2pd: // same, but float to double
             case Mnemonic.Cvtdq2pd: // int to double
             case Mnemonic.Cvtpd2ps: // double to float
-            case Mnemonic.Cvttsd2si: // same, but double to integer
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                 break;
@@ -459,20 +458,24 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 }
             case Mnemonic.Mulss:
             case Mnemonic.Vmulss:
+            case Mnemonic.Mulsd:
+            case Mnemonic.Vmulsd:
                 if (instruction.OpCount == 3)
-                    Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context), ConvertScalarFloatOperand(instruction, 2, true, context));
+                    Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Mulss or Mnemonic.Vmulss, context), ConvertScalarFloatOperand(instruction, 2, instruction.Mnemonic is Mnemonic.Mulss or Mnemonic.Vmulss, context));
                 else if (instruction.OpCount == 2)
-                    Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context));
+                    Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Mulss or Mnemonic.Vmulss, context));
                 else
                     goto default;
 
                 break;
 
             case Mnemonic.Divss: // Divide Scalar Single Precision Floating-Point Values. DEST[31:0] = DEST[31:0] / SRC[31:0]
-                Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context));
+            case Mnemonic.Divsd: // same, scalar double precision
+                Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Divss, context));
                 break;
             case Mnemonic.Vdivss: // VEX Divide Scalar Single Precision Floating-Point Values. DEST[31:0] = SRC1[31:0] / SRC2[31:0]
-                Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context), ConvertScalarFloatOperand(instruction, 2, true, context));
+            case Mnemonic.Vdivsd:
+                Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Vdivss, context), ConvertScalarFloatOperand(instruction, 2, instruction.Mnemonic is Mnemonic.Vdivss, context));
                 break;
 
             case Mnemonic.Ret:
@@ -521,6 +524,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
             case Mnemonic.Addss:
             case Mnemonic.Subss:
+            case Mnemonic.Addsd:
+            case Mnemonic.Subsd:
                 {
                     // Addss and subss are just floating point add/sub, but we don't need to handle the stack stuff
                     // But we do need to handle 2 vs 3 operand forms
@@ -532,20 +537,20 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     {
                         //dest, src1, src2
                         dest = ConvertOperand(instruction, 0);
-                        src1 = ConvertScalarFloatOperand(instruction, 1, true, context);
-                        src2 = ConvertScalarFloatOperand(instruction, 2, true, context);
+                        src1 = ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Addss or Mnemonic.Subss, context);
+                        src2 = ConvertScalarFloatOperand(instruction, 2, instruction.Mnemonic is Mnemonic.Addss or Mnemonic.Subss, context);
                     }
                     else if (instruction.OpCount == 2)
                     {
                         //DestAndSrc1, Src2
                         dest = ConvertOperand(instruction, 0);
                         src1 = dest;
-                        src2 = ConvertScalarFloatOperand(instruction, 1, true, context);
+                        src2 = ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Addss or Mnemonic.Subss, context);
                     }
                     else
                         goto default;
 
-                    if (instruction.Mnemonic == Mnemonic.Subss)
+                    if (instruction.Mnemonic is Mnemonic.Subss or Mnemonic.Subsd)
                         Add(instruction.IP, ISIL.OpCode.Subtract, dest, src1, src2);
                     else
                         Add(instruction.IP, ISIL.OpCode.Add, dest, src1, src2);
@@ -724,7 +729,31 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
             case Mnemonic.Comiss: //comiss is just a floating point compare dest[31:0] == src[31:0]
             case Mnemonic.Ucomiss: // same, but unsigned
-                AddCompareInstruction(instruction.IP, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context));
+            case Mnemonic.Comisd: // and the same pair at double precision
+            case Mnemonic.Ucomisd:
+                AddCompareInstruction(instruction.IP, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Comiss or Mnemonic.Ucomiss, context));
+                break;
+
+            // Numeric conversions keep one ISIL op, with the destination type as the third operand, so the
+            // generator can emit the matching conv.* rather than dropping the instruction.
+            case Mnemonic.Cvtss2sd:
+            case Mnemonic.Cvtsd2ss:
+            case Mnemonic.Cvtsi2sd:
+            case Mnemonic.Cvtsi2ss:
+                Add(instruction.IP, ISIL.OpCode.Convert, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1),
+                    instruction.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Cvtsi2sd
+                        ? context.AppContext.SystemTypes.SystemDoubleType
+                        : context.AppContext.SystemTypes.SystemSingleType);
+                break;
+            case Mnemonic.Cvttss2si:
+            case Mnemonic.Cvtss2si:
+                Add(instruction.IP, ISIL.OpCode.Convert, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1),
+                    context.AppContext.SystemTypes.SystemInt32Type);
+                break;
+            case Mnemonic.Cvttsd2si: // double to integer, truncating
+            case Mnemonic.Cvtsd2si:
+                Add(instruction.IP, ISIL.OpCode.Convert, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1),
+                    context.AppContext.SystemTypes.SystemInt64Type);
                 break;
 
             case Mnemonic.Cmove: // move if condition

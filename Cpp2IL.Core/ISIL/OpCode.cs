@@ -86,6 +86,9 @@ public enum OpCode
     /// <summary>Logical not on op 2, moves the result into op 1</summary>
     Not,
 
+    /// <summary>Converts op 2 to the type described by op 3, and moves the result into op 1</summary>
+    Convert,
+
     /// <summary>Negates op 2, moves the result into op 1</summary>
     Negate,
 

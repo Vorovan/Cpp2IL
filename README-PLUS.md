@@ -199,6 +199,29 @@ evidence it already uses for size-typed locals - was implemented and measured: *
 Those locals never appear as plain operands in typed positions; they appear only as memory bases, where
 the retyper has no demand to read. Typing them needs the analysis layer (see Known limits). Removed.
 
+### 15. Frame-relative accesses: the frame pointer is not in the ISIL (negative result)
+The largest remaining bucket after §13 is `[vN @ rbp_v1+100]` (18 819 sites). Both available
+hypotheses were measured and both are dead:
+
+1. *The alias scan is too narrow.* `ResolveFrameAliases` looks for `mov rX, rsp` only in
+   `graph.EntryBlock.Successors`. Counted over the corpus: `rbp` is a memory base in **5 197** methods,
+   `mov rbp, rsp` exists in **715** — and `entry == anywhere` for all 715, so it is never established
+   later in the graph either. Widening the scan cannot reach the other 4 482.
+2. *The local carries the frame slot* (`mov v4, &stack_-38` as an alias source): 0 occurrences across
+   5 296 methods (§14). What survives is `Register "rbp"` with no assigning instruction, i.e. the frame
+   layout those offsets are relative to was never recorded.
+
+Nothing was changed. Recovering the 715 that do establish `rbp = rsp` would also need liveness tracking
+across the graph, since any other write to `rbp` drops the alias.
+
+### 16. What reporting frame stores costs the reader
+Upstream silently popped stores to frame slots; this fork reports them (§13). Checked at method level,
+`WeaponsController.FireGP`: the plus output keeps every line of the baseline's logic
+(`if (_net != null && _net.HasLauncher(weapon.WeaponID) && _gp != 0)` … `_net.Fire(…)`, `_gp - 1`,
+`_sound.PlaySound_GPLauncher()`) and adds seven notes at the top for `[v1 @ rsp+8]` … `[rsp-58]`. The
+baseline's shorter version of that method exists *because* those stores were dropped, so the two
+outputs are not equivalent — the baseline is the lossy one.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -251,7 +274,9 @@ Test suite: `Cpp2IL.Core.Tests` 86/86 pass on the fork (upstream suite, unmodifi
   with no type (72 486); typing those needs the analysis layer — retyping them in the generator measures
   as exactly 0 (§14). Frame slots relative to `rbp` (18 819) need a frame layout ISIL does not record
   (extending `ResolveFrameAliases` to local bases registered 0 aliases across 5 296 methods, so that
-  code was dropped). The runtime-metadata (89 556) and static-storage (14 778) reads are named per §13;
+  code was dropped; and only 715 of the 5 197 methods that use `rbp` as a base ever contain
+  `mov rbp, rsp`, all of them at the entry block — see §15). The runtime-metadata (89 556) and
+  static-storage (14 778) reads are named per §13;
   resolving them is a LibCpp2IL task — it does not expose the image `static-fields data` base or the
   per-field static offset for metadata v108.
 - Remaining ILSpy noise after the changes, top classes on the A/B subset: `Expected I, but got Obj`

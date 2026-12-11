@@ -374,6 +374,28 @@ but not at a decoded boundary. So this is not a truncated-range or decoder-desyn
 Only **329** of those targets are managed method entries, so a tail-call fix would recover 5 % of them;
 the rest is native code, the same wall as §20.
 
+### 23. The vtable offset was 8 bytes off, and that was all the virtual calls needed
+`Indirect call: … (should have been resolved before IL gen)` was 31 831 sites. The resolver for
+vtable dispatch already existed (`ResolveVirtualCalls`), and it already computed the slot from
+`[klass + addend]` — but with a hardcoded vtable offset of 0x138 and 16-byte `VirtualInvokeData` pairs.
+
+The offsets say otherwise. Of 19 344 class-typed indirect calls with a numeric addend, **19 342** sit
+`8 mod 16` away from 0x138, and only 2 are multiples of 16 — so those offsets are `0 mod 16` away from
+**0x140**. The build's vtable starts 8 bytes later than the constant assumes (the code already carried a
+`TODO this is almost certainly not correct on every version`).
+
+Both offsets are now tried, the hardcoded one first, so a build that matches the original constant
+behaves exactly as before. `scripts/vtable_spacing.py` prints the distribution and is the check to rerun
+on another target.
+
+Full tree: indirect calls 31 831 → **13 155** (18 676 resolved to a real method), `Expected …` comments
+238 284 → 227 592, notes 382 466 → 363 390, decompiled lines 5 069 703 → 5 018 096. `Unknown result type`
+moved the other way, 21 169 → 21 273 (+104): a resolved call brings the callee's real signature into
+scope, which surfaces mismatches that were previously hidden behind a placeholder.
+
+What does not resolve: the 5 158 `[vN @ reg]` calls with no class type at all, open generic parameters
+(`<accountIds>j__TPar>`), and slots past the type's vtable count.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -386,17 +408,18 @@ Full tree (22 894 `.cs`), baseline `e57e5d5` → plus (this branch):
 | metric | baseline | plus | Δ |
 |---|---|---|---|
 | methods decompiled | 115 037 / 115 040 | **115 040 / 115 040** | 100 %, no stubs |
-| ILSpy `Expected …, but got …` comments | 555 138 | **238 284** | **−57.1 %** |
-| `Unknown result type` comments | 94 734 | **21 169** | **−77.7 %** |
-| files carrying IL diagnostics | 9 152 | 8 876 | −276 |
-| decompiled lines | 5 569 722 | 5 069 703 | −500 019 |
+| ILSpy `Expected …, but got …` comments | 555 138 | **227 592** | **−59.0 %** |
+| `Unknown result type` comments | 94 734 | **21 273** | **−77.5 %** |
+| files carrying IL diagnostics | 9 152 | 8 743 | −409 |
+| decompiled lines | 5 569 722 | 5 018 096 | −551 626 |
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
 | `Stack state not settling` | 3 | **0** | −3 |
 | `Unmanaged memory load` placeholders | 259 818 | 89 841 | **−169 977** |
 | static field accesses resolved by name | 0 | **41 574** | see §19 |
 | `Not implemented instruction` | — | **4 205** | was 9 701, see §21 |
+| indirect (virtual) calls resolved to a method | 0 | **18 676** | 31 831 → 13 155 left, see §23 |
 | `Method not found` (native code, no symbol) | — | 115 309 | see §20, §22 |
-| `NoteDecompilerIssue` calls | 421 890 | 382 466 | −39 424 |
+| `NoteDecompilerIssue` calls | 421 890 | 363 390 | −58 500 |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 
 On the fixed A/B subset (1 105 files) the same comparison: 35 634 → 19 914 `Expected …` comments (−44.1 %).

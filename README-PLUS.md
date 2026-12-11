@@ -439,8 +439,24 @@ What was kept is the honest half: when the address is a known method pointer, sa
 Call to Vector3i..ctor() at 0x1806051E0 (no analysed body at this pointer)
 ```
 
-`Method not found` 115 268 → 65 888, and 49 376 sites now name their callee. The remainder are addresses
-that are not method pointers at all — native code, §20.
+`Method not found` 115 268 → 65 888, and 49 376 sites now name their callee, with the declaring type's
+full name — without it three separate `BitWriter` types (Protocol, P20…P24) are indistinguishable:
+
+```
+Call to Blockade.Protocol.BitWriter.Fail at 0x1815DE5D0 (no analysed body at this pointer)
+Call to System.Math.Abs at 0x… (no analysed body at this pointer)
+```
+
+The names also say what the bucket is, and it is not only the engine: 20 252 of them are the game's own
+`Blockade.Protocol.*`, 5 701 `System.Math`, 2 153 `UnityEngine.UIElements`, 1 852 `System.String`,
+1 419 `System.Runtime`, 1 412 `System.Environment`, 1 010 `BestHTTP.SecureProtocol`, 550
+`Epic.OnlineServices`. There is no `Blockade.Protocol` assembly in the output at all — only
+`Blockade.Net2`, which carries that namespace, and `Blockade.Protocol.Frozen` (P20…P24) — so those
+calls target a type whose image is not emitted. The corlib and engine groups are the straightforward
+case: their implementation ships outside `GameAssembly`. Either way `ResolveContextForMethod` returns null
+because the declaring type's image is not loaded, not because the method is missing.
+
+The remainder (65 888) are addresses that are not method pointers at all — native code, §20.
 
 One measurement from this work was a false signal worth recording: an intermediate run reported notes
 363 390 → 97 877 and decompiled lines 5 018 096 → 3 066 750. That was not improvement — the crashing pass

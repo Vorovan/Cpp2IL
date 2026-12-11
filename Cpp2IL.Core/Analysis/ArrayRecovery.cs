@@ -55,6 +55,16 @@ public static class ArrayRecovery
                     continue;
                 }
 
+                // An access at an element's exact start that carries a value narrower than the element is
+                // that element's first field - the packed stores in this game write .x and .y that way. A
+                // value of the element type is the element itself, so the value's type has to say so first.
+                if (memory.Index == null && memory.Scale == 0
+                    && ElementStartFieldStore(instruction, memory, array, arrayType, pointerSize) is { } startAccess)
+                {
+                    instruction.SetOperand(i, startAccess);
+                    continue;
+                }
+
                 // An offset landing inside an element rather than at its start is a field of that element.
                 // Reference-sized elements leave no room for one, and an exact start is already an
                 // ArrayAccess above, so this is the struct case the two paths between them miss.
@@ -189,6 +199,25 @@ public static class ArrayRecovery
             return memory.Scale == 0 ? new Immediate(offset / elementSize) : null;
 
         return memory.Scale == elementSize && offset == 0 ? memory.Index : null;
+    }
+
+    private static IOperand? ElementStartFieldStore(Instruction instruction, MemoryOperand memory, LocalVariable array,
+        SzArrayTypeAnalysisContext arrayType, int pointerSize)
+    {
+        if (instruction is not { OpCode: OpCode.Move, Operands: [MemoryOperand stored, LocalVariable { Type: { } valueType }] }
+            || !ReferenceEquals(stored, memory))
+            return null;
+
+        var elementType = arrayType.ElementType;
+        var elementSize = MetadataElementSize(elementType, pointerSize);
+
+        if (elementSize <= 0 || memory.Addend != ElementsOffset(pointerSize))
+            return null;
+
+        // narrower than the element means it cannot be the element, so it has to be the field at offset zero
+        return TypeSizes.UnboxedSize(valueType, pointerSize) >= elementSize
+            ? null
+            : new MemoryOperand(new ArrayAccess(array, new Immediate(0)), null, 0, 0);
     }
 
     // [array + header + i*stride + fieldOffset] names a field of element i, which no single array op

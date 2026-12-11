@@ -418,11 +418,11 @@ public static class IlGenerator
                         // several namespaces in this corpus (three separate BitWriter types), and the reader
                         // cannot tell them apart otherwise.
                         var calleeName = callee is { } calleeMethod && calleeMethod.DeclaringType is { } declaringType
-                            ? $"{declaringType.FullName}.{calleeMethod.Name}"
+                            ? $"{declaringType.FullName}.{calleeMethod.Name}({string.Join(", ", calleeMethod.Parameters.Select(p => p?.ToString() ?? "?"))})"
                             : callee?.GlobalKey;
 
                         instructions.Add(CilOpCodes.Ldstr, calleeName is not null
-                            ? $"Call to {calleeName} at 0x{targetAddress.UnsignedValue:X} (no analysed body at this pointer)"
+                            ? $"Call to {calleeName} at 0x{targetAddress.UnsignedValue:X} (analysed method; this pointer is not the one the analysis recorded)"
                             : $"Method not found @0x{targetAddress.UnsignedValue:X}");
                     }
                     else // Probably key function. Just the target, the full operand dump is huge and blows the 16MB #US heap limit

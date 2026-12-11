@@ -463,6 +463,31 @@ One measurement from this work was a false signal worth recording: an intermedia
 had replaced method bodies with exception text, so there was less code left to describe. It was caught by
 reading one method's body, not by the metrics.
 
+### 26. Those callees are analysed — the pointer is just not the recorded one
+§25 explained the named calls as "the declaring type's image is not loaded". A probe said otherwise, and
+the probe is the number to keep: of 45 000 named-call sites sampled, the declaring type resolved in
+**45 000 / 45 000**, and the method definition was present in that type's `Methods` in **45 000 / 45 000**.
+The callee *is* analysed and decompiled.
+
+So the miss is in the key, not in the data: `MethodsByAddress` is populated from
+`InstructionSet.GetPointerForMethod(m)`, while the metadata map `MethodsByPtr` is built from
+`Il2CppMethodDefinition.MethodPointer`. For these calls the two disagree, so an address lookup against the
+first fails while the second finds the definition.
+
+Resolving the target anyway was measured twice and stays rejected (§25): the call was lifted against the
+unmanaged convention, which lays out every argument register, so the operand count never matches the
+signature — emitting it produced +12 260 `Expected …` comments and three methods turned into exception
+bodies. Binding arguments to a signature we did not observe would be inventing them.
+
+What the label carries instead is the declared signature and the fact that the callee exists:
+
+```
+Call to System.BitConverter.ToInt64(System.Byte[] value, System.Int32 startIndex) at 0x182DEE570
+  (analysed method; this pointer is not the one the analysis recorded)
+```
+
+49 376 labels. A reader can now find the callee in the output and see its real parameters.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -483,7 +508,7 @@ Full tree (22 894 `.cs`), baseline `e57e5d5` → plus (this branch):
 | `Stack state not settling` | 3 | **0** | −3 |
 | `Unmanaged memory load` placeholders | 259 818 | 89 841 | **−169 977** |
 | static field accesses resolved by name | 0 | **41 574** | see §19 |
-| calls named by their method pointer | 0 | **49 376** | see §25 |
+| calls named with their signature | 0 | **49 376** | see §25, §26 |
 | `Not implemented instruction` | — | **4 205** | was 9 701, see §21 |
 | indirect (virtual) calls resolved to a method | 0 | **18 676** | 31 831 → 13 155 left, see §23 |
 | `Method not found` (not a method pointer: native code) | — | 65 888 | was 115 268, see §20, §25 |

@@ -261,7 +261,23 @@ public static class MetadataResolver
 
             // Duplicated/Shared method bodies are resolved later in ResolveCallsViaMethodInfo/ResolveAmbiguousCalls.
             if (targetMethods is not [{ } singleTargetMethod])
+            {
+                // A shared body can map to several declarations of the same operation. Committing is only safe
+                // when they are indistinguishable end to end: same staticness, same parameter types, same
+                // return type - the operand layout the lifter built for one of them is then the layout the
+                // other expects, so picking one is not a guess. Shape-equal-but-differently-typed candidates
+                // are left to the receiver-based passes.
+                if (targetMethods.Count > 1 && SameSignature(targetMethods[0], targetMethods))
+                {
+                    callInstruction.SetOperand(0, targetMethods[0]);
+                    targetMethods[0].AppContext.InstructionSet.CallingConventionResolver?
+                        .RemapRawArguments(callInstruction, targetMethods[0]);
+
+                    continue;
+                }
+
                 continue;
+            }
 
             callInstruction.SetOperand(0, singleTargetMethod);
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod);
@@ -269,6 +285,16 @@ public static class MetadataResolver
 
         method.ControlFlowGraph.MergeCallBlocks();
     }
+
+    /// <summary>
+    /// Whether every candidate has the signature the first one has, end to end: staticness, parameter types
+    /// in order, return type. Only then is the lifter's operand layout valid for whichever one is picked.
+    /// </summary>
+    private static bool SameSignature(MethodAnalysisContext first, List<MethodAnalysisContext> candidates)
+        => candidates.All(c => c.IsStatic == first.IsStatic
+            && ReferenceEquals(c.ReturnType, first.ReturnType)
+            && c.Parameters.Count == first.Parameters.Count
+            && !c.Parameters.Where((p, i) => !ReferenceEquals(p, first.Parameters[i])).Any());
 
     /// <summary>
     /// Resolves calls whose address maps to more than one method by matching the receiver's known

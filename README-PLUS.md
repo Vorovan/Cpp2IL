@@ -488,6 +488,40 @@ Call to System.BitConverter.ToInt64(System.Byte[] value, System.Int32 startIndex
 
 49 376 labels. A reader can now find the callee in the output and see its real parameters.
 
+### 27. Shared bodies: the resolver skips them, and that was 14 673 calls
+§26 said the callee is analysed and the pointer merely differs. The reason the operand stayed an
+Immediate is one line in the main call resolver:
+
+```csharp
+// Duplicated/Shared method bodies are resolved later in ResolveCallsViaMethodInfo/ResolveAmbiguousCalls.
+if (targetMethods is not [{ } singleTargetMethod])
+    continue;
+```
+
+An address with more than one candidate is left to later passes that are, by their own comment,
+"conservative by design" — and they do not cover the remainder.
+
+Two censuses located it. In the lifter's unmanaged branch: 460 000 calls, **0** of them with a target the
+metadata knows as a method pointer — so the unresolved calls did not come from there. In the generator:
+of 100 000 Immediate-target call sites, **49 151** are in `MethodsByAddress`, i.e. the lifter did take the
+managed branch and something later never converted the operand.
+
+Committing a shared body is only safe when the candidates are indistinguishable end to end, because the
+lifter builds the operand layout for one of them. Three variants were measured on the full tree:
+
+| rule | notes | `Expected …` |
+|---|---|---|
+| staticness + parameter count + return type | −36 390 | **+10 436** |
+| … also same declaring type | −949 | +943 |
+| **full signature** (staticness, parameter types in order, return type) | **−15 099** | **+806** |
+
+The loose rule's +10 436 comments are not noise: comparing parameter *counts* while ignoring their types
+lets a layout built for one candidate be emitted against another, so those comments are evidence of
+mis-binding. The shipped rule compares parameter types element by element
+(`MetadataResolver.SameSignature`), which keeps 41 % of the loose rule's gain at 8 % of its noise.
+
+Named labels went 49 376 → 34 703: 14 673 of them are now real calls.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -500,19 +534,20 @@ Full tree (22 894 `.cs`), baseline `e57e5d5` → plus (this branch):
 | metric | baseline | plus | Δ |
 |---|---|---|---|
 | methods decompiled | 115 037 / 115 040 | **115 040 / 115 040** | 100 %, no stubs |
-| ILSpy `Expected …, but got …` comments | 555 138 | **227 592** | **−59.0 %** |
-| `Unknown result type` comments | 94 734 | **21 273** | **−77.5 %** |
+| ILSpy `Expected …, but got …` comments | 555 138 | **228 376** | **−58.9 %** |
+| `Unknown result type` comments | 94 734 | **21 927** | **−76.9 %** |
 | files carrying IL diagnostics | 9 152 | 8 743 | −409 |
-| decompiled lines | 5 569 722 | 5 018 096 | −551 626 |
+| decompiled lines | 5 569 722 | 5 010 357 | −559 365 |
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
 | `Stack state not settling` | 3 | **0** | −3 |
 | `Unmanaged memory load` placeholders | 259 818 | 89 841 | **−169 977** |
 | static field accesses resolved by name | 0 | **41 574** | see §19 |
-| calls named with their signature | 0 | **49 376** | see §25, §26 |
+| calls named with their signature | 0 | **34 703** | was 49 376; 14 673 became real calls, see §25–§27 |
+| shared-body calls resolved to a method | 0 | **14 673** | see §27 |
 | `Not implemented instruction` | — | **4 205** | was 9 701, see §21 |
 | indirect (virtual) calls resolved to a method | 0 | **18 676** | 31 831 → 13 155 left, see §23 |
 | `Method not found` (not a method pointer: native code) | — | 65 888 | was 115 268, see §20, §25 |
-| `NoteDecompilerIssue` calls | 421 890 | 363 390 | −58 500 |
+| `NoteDecompilerIssue` calls | 421 890 | 348 264 | −73 626 |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 
 On the fixed A/B subset (1 105 files) the same comparison: 35 634 → 19 914 `Expected …` comments (−44.1 %).

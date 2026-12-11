@@ -548,6 +548,37 @@ other reads, so turning them into `array[i]` would invent indices.
 The same applies to the indexed shape, `[v186 @ rcx_v11+20+buffer @ rdx (System.Byte[])]`: the base is a
 bare register with no type, so there is nothing for the field or element lookup to resolve against.
 
+### 29. Lowering packed SIMD: checked before writing it, and it does not fit
+The proposal was to lower `punpcklbw`/`punpcklwd` (and then the packed float arithmetic) onto primitives
+ILIL already has, rather than declaring the family unrepresentable. Feasibility was checked first, and it
+fails on three counts:
+
+1. **ISIL has no lane primitive.** `ISIL/OpCode.cs` contains no extract/insert/concat/shuffle, and no
+   bit-vector type. A bit-slice lowering would need one, and an aggregate lowering needs somewhere to put
+   the register's bytes.
+2. **The generator cannot load a bare register.** `LoadOperand`'s switch covers Immediate, FloatLiteral,
+   DoubleLiteral, StringLiteral, LocalVariable, ArrayLength, AddressOf, ArrayAccess, FieldReference,
+   MemoryOperand and the runtime metadata types — there is no `case Register`. A register is a whole-value
+   operand used for call targets and argument slots, not storage a byte can be read from.
+3. **CIL has no 128-bit slot either**, which is the same wall that blocked `sqrt` (§24: AsmResolver has no
+   `Sqrt` opcode at all).
+
+So the aggregate approach is not a bounded patch: it needs new ISIL primitives, register loading in the
+emitter, and a 128-bit CIL representation. Recorded as a redesign; not attempted.
+
+What ships instead is the part that is honest and cheap: the note says what the instruction computes, so a
+reader reconstructing a protocol parser by hand has the lane layout rather than a mnemonic.
+
+```
+Not implemented instruction: "punpcklbw xmm1,xmm0: interleaves the low 8 bytes of both operands
+  into the low 64 bits (a0,b0,a1,b1,...,a7,b7), zeroing the high half"
+Not implemented instruction: "mulps xmm0,xmm2: multiplies the four 32-bit float lanes element-wise"
+```
+
+The count is unchanged — `Not implemented instruction` stays at 4 205, covering mulps 534, addps 534,
+subps 437, psrldq 225 and the two punpck forms (18 between them). This is labelling, not removal, and the
+metrics did not move (228 389 / 21 927), which is the check that it was labelling.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`

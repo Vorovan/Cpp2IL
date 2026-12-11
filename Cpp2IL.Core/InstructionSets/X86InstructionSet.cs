@@ -1074,7 +1074,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Add(instruction.IP, ISIL.OpCode.Nop);
                 break;
             default:
-                Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                Add(instruction.IP, ISIL.OpCode.NotImplemented,
+                    new ISIL.StringLiteral(PackedSemantics(instruction) is { } semantics
+                        ? $"{FormatInstruction(instruction)}: {semantics}"
+                        : FormatInstruction(instruction)));
                 break;
         }
 
@@ -1205,6 +1208,26 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         //Only addend
         return new ISIL.MemoryOperand(addend: (long)instruction.MemoryDisplacement64);
     }
+
+    /// <summary>
+    /// What a packed instruction computes, so that a reader reconstructing the code by hand knows the lane
+    /// layout instead of guessing from the mnemonic. The value itself still cannot be represented: ISIL has no
+    /// lane primitive and the generator cannot load a bare register onto the CIL stack (README-PLUS §29).
+    /// </summary>
+    private static string? PackedSemantics(Instruction instruction) => instruction.Mnemonic switch
+    {
+        Mnemonic.Punpcklbw => "interleaves the low 8 bytes of both operands into the low 64 bits (a0,b0,a1,b1,...,a7,b7), zeroing the high half",
+        Mnemonic.Punpcklwd => "interleaves the low 4 words of both operands into the low 32 bits (a0,b0,a1,b1,a2,b2,a3,b3), zeroing the high half",
+        Mnemonic.Addps => "adds the four 32-bit float lanes element-wise",
+        Mnemonic.Subps => "subtracts the four 32-bit float lanes element-wise",
+        Mnemonic.Mulps => "multiplies the four 32-bit float lanes element-wise",
+        Mnemonic.Divps => "divides the four 32-bit float lanes element-wise",
+        Mnemonic.Movmskps => "collects the sign bit of each float lane into an integer mask",
+        Mnemonic.Psrldq => "shifts the whole 128-bit value right by the given number of bytes",
+        Mnemonic.Psrld => "shifts each lane right by the given number of bits",
+        Mnemonic.Pslld => "shifts each lane left by the given number of bits",
+        _ => null
+    };
 
     /// <summary>
     /// Follows a direct jump chain (E9 rel32 / EB rel8) to the entry a trampoline really calls. Returns null

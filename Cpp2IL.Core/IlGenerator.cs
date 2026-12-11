@@ -414,8 +414,15 @@ public static class IlGenerator
                             .GetManagedMethodImplementationsAtAddress(targetAddress.UnsignedValue)
                             is { Count: > 0 } implementations ? implementations[0] : null;
 
-                        instructions.Add(CilOpCodes.Ldstr, callee?.GlobalKey is { } name
-                            ? $"Call to {name} at 0x{targetAddress.UnsignedValue:X} (no analysed body at this pointer)"
+                        // The declaring type's full name, not its simple name: the same type name appears in
+                        // several namespaces in this corpus (three separate BitWriter types), and the reader
+                        // cannot tell them apart otherwise.
+                        var calleeName = callee is { } calleeMethod && calleeMethod.DeclaringType is { } declaringType
+                            ? $"{declaringType.FullName}.{calleeMethod.Name}"
+                            : callee?.GlobalKey;
+
+                        instructions.Add(CilOpCodes.Ldstr, calleeName is not null
+                            ? $"Call to {calleeName} at 0x{targetAddress.UnsignedValue:X} (no analysed body at this pointer)"
                             : $"Method not found @0x{targetAddress.UnsignedValue:X}");
                     }
                     else // Probably key function. Just the target, the full operand dump is huge and blows the 16MB #US heap limit

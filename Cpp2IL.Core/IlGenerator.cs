@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using AsmResolver.DotNet;
@@ -10,6 +11,7 @@ using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using LibCpp2IL;
 using Cpp2IL.Core.Utils.AsmResolver;
 
 namespace Cpp2IL.Core;
@@ -818,7 +820,7 @@ public static class IlGenerator
                 if (TryEmitFieldLoad(memory, method, locals, retyper, instructions, expectedType))
                     break;
 
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic(DescribeMemoryAccess(memory, false)));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic(DescribeMemoryAccess(memory, false, retyper, expectedType)));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 PushUnknownPlaceholder(expectedType);
                 break;
@@ -1010,15 +1012,25 @@ public static class IlGenerator
     /// <summary>
     /// What a memory access the member resolver could not model actually touches. Most of them are not
     /// unmanaged data at all: il2cpp reads its own class / method metadata through the same pointer +
-    /// offset shape, and static fields are read through an absolute address. Saying which one it is
-    /// keeps the "unmanaged" bucket honest and tells the reader what the code is looking at.
+    /// offset shape, and a constant-address operand is image data rather than a field. Saying which one
+    /// it is keeps the "unmanaged" bucket honest and tells the reader what the code is looking at.
     /// </summary>
-    private static string DescribeMemoryAccess(MemoryOperand memory, bool isStore)
+    private static string DescribeMemoryAccess(MemoryOperand memory, bool isStore, LocalRetyper? retyper,
+        TypeAnalysisContext? demandedType = null)
     {
         var direction = isStore ? "store" : "load";
 
         if (memory.IsConstant)
-            return $"Static field storage {direction} at 0x{memory.Addend:X} (not resolved to a field)";
+        {
+            // Every constant-address operand in this corpus maps inside the image, so this is image data -
+            // read-only constants in .rdata and initialised globals in .data - not a static field block,
+            // which the runtime allocates outside the image.
+            var value = retyper is { } rty ? TryReadImageValue(rty.Binary, (ulong)memory.Addend, demandedType) : null;
+
+            return value is null
+                ? $"Storage access at 0x{memory.Addend:X} (outside the image, or unreadable, not a field)"
+                : $"Image data {direction} at 0x{memory.Addend:X} {value}";
+        }
 
         var baseType = memory.Base switch
         {
@@ -1036,6 +1048,50 @@ public static class IlGenerator
         fullName.StartsWith("Il2Cpp", StringComparison.Ordinal)
         || fullName.Contains("Rgctx", StringComparison.Ordinal)
         || fullName.Contains("StaticFieldStorage", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Reads what the image holds at a constant address, in the shape the access asks for. Returns null
+    /// when the address is not inside the image.
+    /// </summary>
+    private static string? TryReadImageValue(Il2CppBinary binary, ulong address, TypeAnalysisContext? demandedType)
+    {
+        try
+        {
+            var raw = binary.MapVirtualAddressToRaw(address, false);
+            if (raw < 0 || raw + 4 > binary.RawLength)
+                return null;
+
+            var bytes = new byte[4];
+            for (var i = 0; i < 4; i++)
+                bytes[i] = binary.GetByteAtRawAddress((ulong)(raw + i));
+
+            if (demandedType is { FullName: "System.Single" or "System.Double" })
+            {
+                var isDouble = demandedType.FullName == "System.Double";
+                var width = isDouble && raw + 8 <= binary.RawLength ? 8 : 4;
+                var valueBytes = ReadImageValue(binary, raw, width);
+
+                return isDouble && width == 8
+                    ? $"(image double {BitConverter.ToDouble(valueBytes, 0).ToString("R", CultureInfo.InvariantCulture)})"
+                    : $"(image float {BitConverter.ToSingle(valueBytes, 0).ToString("R", CultureInfo.InvariantCulture)})";
+            }
+
+            return $"(image bytes 0x{BitConverter.ToUInt32(bytes, 0):X8})";
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static byte[] ReadImageValue(Il2CppBinary binary, long raw, int size)
+    {
+        var bytes = new byte[size];
+        for (var i = 0; i < size; i++)
+            bytes[i] = binary.GetByteAtRawAddress((ulong)(raw + i));
+
+        return bytes;
+    }
 
     private static List<FieldAnalysisContext>? ResolveFieldPath(TypeAnalysisContext? baseType, long addend, int depth = 0)
     {
@@ -1306,7 +1362,7 @@ public static class IlGenerator
                 if (TryEmitFieldStore(memory, method, locals, retyper, instructions))
                     break;
 
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic(DescribeMemoryAccess(memory, true)));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic(DescribeMemoryAccess(memory, true, retyper)));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Pop);
                 break;

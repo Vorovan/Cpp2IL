@@ -222,6 +222,34 @@ Upstream silently popped stores to frame slots; this fork reports them (§13). C
 baseline's shorter version of that method exists *because* those stores were dropped, so the two
 outputs are not equivalent — the baseline is the lossy one.
 
+### 17. A constant-address operand is image data, not a static field
+§13 labelled every `[0x…]`-shaped access "Static field storage … (not resolved to a field)". That was
+wrong, and the check is cheap: parse the PE headers and see where those addresses live.
+
+`GameAssembly.dll` has `ImageBase 0x180000000`, `SizeOfImage 0x578D000` (91.8 MB). All 4 972 distinct
+addresses (14 778 sites) fall inside it: `.rdata` (read-only constants) and `.data` (initialised
+globals). A static field block is allocated by the runtime *outside* the image, so a constant address
+known at build time cannot be one.
+
+So the label now reads the image and says what is there, via `MapVirtualAddressToRaw` +
+`GetByteAtRawAddress`, decoding as float/double when the access asks for one:
+
+```
+Image data load at 0x184283BD8 (image float 0.5)
+Image data load at 0x184283C60 (image float NaN)
+Image data load at 0x184B5AC18 (image bytes 0x84DB4328)
+```
+
+The wording keeps the claim inside what is known: in `.data` those bytes are the image's *pre-run*
+content, not necessarily the value the code reads at runtime, so it says "image bytes", not "value".
+
+Formatting is pinned to `CultureInfo.InvariantCulture` — the first run printed `0,01` and `не число`
+under the Russian locale, which would have made the output differ by machine language.
+
+Full tree: 10 577 loads + 4 200 stores relabelled, 619 float / 8 double / 14 150 raw-bytes labels,
+1 site outside the image, and **0** "static field storage" labels left. The mismatch metrics are
+unchanged (318 360 / 21 485), which is the check that this was labelling and not code generation.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -241,7 +269,7 @@ Full tree (22 894 `.cs`), baseline `e57e5d5` → plus `078e603`:
 | methods over the size cap (stubbed) | 6 | 0 | −6 |
 | `Stack state not settling` | 3 | **0** | −3 |
 | `Unmanaged memory load` placeholders | 259 818 | 123 281 | **−136 537** |
-| … of which named as runtime metadata / static storage | 0 | 89 556 + 14 778 | see §13 |
+| … of which named as runtime metadata / image data | 0 | 89 556 + 14 777 (+1 outside image) | see §13, §17 |
 | `Unmanaged memory store` | 0 (silently popped) | 81 064 | reported, not hidden |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 
@@ -276,9 +304,8 @@ Test suite: `Cpp2IL.Core.Tests` 86/86 pass on the fork (upstream suite, unmodifi
   (extending `ResolveFrameAliases` to local bases registered 0 aliases across 5 296 methods, so that
   code was dropped; and only 715 of the 5 197 methods that use `rbp` as a base ever contain
   `mov rbp, rsp`, all of them at the entry block — see §15). The runtime-metadata (89 556) and
-  static-storage (14 778) reads are named per §13;
-  resolving them is a LibCpp2IL task — it does not expose the image `static-fields data` base or the
-  per-field static offset for metadata v108.
+  image-data (14 777) reads are named per §13 and §17; the image-data ones are constants and
+  pre-run global storage in the image, and what the runtime holds there is not knowable from the file.
 - Remaining ILSpy noise after the changes, top classes on the A/B subset: `Expected I, but got Obj`
   (4 363), `Expected VT, but got Ref` (3 061), `Expected Obj, but got I` (2 459). The middle one is
   visible in `AirBomb.Write`: the receiver is a raw pointer computed by `AddByteOffset`, IL2CPP calls

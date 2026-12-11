@@ -8,6 +8,7 @@ using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils.AsmResolver;
+using LibCpp2IL;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -167,6 +168,9 @@ public sealed class LocalRetyper(MethodAnalysisContext method)
 
     /// <summary>Core library types, so the generator can push a placeholder of the right shape.</summary>
     public SystemTypesContext SystemTypes => method.AppContext.SystemTypes;
+
+    /// <summary>The parsed image, so the generator can say what a constant address actually holds.</summary>
+    public Il2CppBinary Binary => method.AppContext.Binary;
 
     /// <summary>
     /// Called at every use site that carries a managed type, with the operand loaded there.

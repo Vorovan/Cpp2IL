@@ -522,6 +522,32 @@ mis-binding. The shipped rule compares parameter types element by element
 
 Named labels went 49 376 → 34 703: 14 673 of them are now real calls.
 
+### 28. What a typed base that still misses actually is
+The `Unmanaged memory …` notes with a *typed* base look like resolver failures — 23 934 of them, e.g.
+`[v412 @ rdx_v2 (System.Int32)+B0]`, `[v138 @ rcx_v5 (UnityEngine.Vector3[])+28]`. A census of the
+resolver's misses gives the top owner types:
+
+| owner | misses |
+|---|---|
+| `Il2CppMethodInfo` | 29 222 |
+| `System.Byte[]` | 20 445 |
+| `System.Object[]` | 19 622 |
+| `System.String[]` | 16 898 |
+| `System.UInt32[]` | 15 866 |
+| `Il2CppClass<…>` | 15 096 |
+
+Two of those rows are runtime metadata (§13) and four are arrays. For the arrays the question is whether
+the offsets are element accesses: an il2cpp SZArray header is 32 bytes, so an offset ≥ 32 whose distance
+to 32 is a multiple of the element size would be `array[i]`.
+
+`scripts/array_base_shapes.py` answers it on the output: **30** array-typed constant-offset accesses
+reach the C# at all, **27** of them sit inside the 32-byte header (top offset `0x10`), and **0** are
+aligned element accesses. There is no element-access population to convert — the offsets are header and
+other reads, so turning them into `array[i]` would invent indices.
+
+The same applies to the indexed shape, `[v186 @ rcx_v11+20+buffer @ rdx (System.Byte[])]`: the base is a
+bare register with no type, so there is nothing for the field or element lookup to resolve against.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`

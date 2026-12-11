@@ -50,7 +50,17 @@ public static class ArrayRecovery
                 }
 
                 if (ElementIndex(memory, arrayType, pointerSize) is { } index)
+                {
                     instruction.SetOperand(i, new ArrayAccess(array, index));
+                    continue;
+                }
+
+                // An offset landing inside an element rather than at its start is a field of that element.
+                // Reference-sized elements leave no room for one, and an exact start is already an
+                // ArrayAccess above, so this is the struct case the two paths between them miss.
+                if (memory.Index == null && memory.Scale == 0
+                    && ElementFieldAccess(memory, array, arrayType, pointerSize) is { } fieldAccess)
+                    instruction.SetOperand(i, fieldAccess);
             }
         }
     }
@@ -179,6 +189,34 @@ public static class ArrayRecovery
             return memory.Scale == 0 ? new Immediate(offset / elementSize) : null;
 
         return memory.Scale == elementSize && offset == 0 ? memory.Index : null;
+    }
+
+    // [array + header + i*stride + fieldOffset] names a field of element i, which no single array op
+    // expresses - the generator reaches the element address and loads the field off it.
+    private static IOperand? ElementFieldAccess(MemoryOperand memory, LocalVariable array,
+        SzArrayTypeAnalysisContext arrayType, int pointerSize)
+    {
+        var elementType = arrayType.ElementType;
+
+        if (!elementType.IsValueType)
+            return null;
+
+        var elementSize = MetadataElementSize(elementType, pointerSize);
+
+        if (elementSize <= 0)
+            return null;
+
+        var delta = memory.Addend - ElementsOffset(pointerSize);
+
+        if (delta < 0)
+            return null;
+
+        var remainder = delta % elementSize;
+
+        if (remainder == 0)
+            return null;
+
+        return new MemoryOperand(new ArrayAccess(array, new Immediate(delta / elementSize)), null, remainder, 0);
     }
 
     private static long ElementSize(TypeAnalysisContext elementType, int pointerSize)

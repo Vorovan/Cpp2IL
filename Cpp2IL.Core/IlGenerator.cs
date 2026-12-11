@@ -854,7 +854,7 @@ public static class IlGenerator
                     break;
                 }
                 // [byref/object + constant offset] is a field access, same as on the store side
-                if (TryEmitFieldLoad(memory, method, locals, retyper, instructions, expectedType))
+                if (TryEmitFieldLoad(memory, method, locals, retyper, instructions, expectedType, writeLine))
                     break;
 
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic(DescribeMemoryAccess(memory, false, retyper, expectedType)));
@@ -1217,9 +1217,31 @@ public static class IlGenerator
 
     private static bool TryEmitFieldLoad(MemoryOperand memory, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, LocalRetyper? retyper, CilInstructionCollection instructions,
-        TypeAnalysisContext? expectedType = null)
+        TypeAnalysisContext? expectedType = null, IMethodDescriptor? writeLine = null)
     {
-        if (memory.Scale != 0 || memory.Index != null || memory.Base is not LocalVariable owner)
+        if (memory.Scale != 0 || memory.Index != null)
+            return false;
+
+        // A field of an array element: the element's address comes first, then the field inside it
+        if (memory.Base is ArrayAccess access)
+        {
+            var elementType = GetArrayElementType(access.Array, null);
+
+            if (elementType is null || writeLine is null
+                || ResolveFieldPath(elementType, memory.Addend) is not { Count: > 0 } elementPath)
+                return false;
+
+            LoadLocal(access.Array, method, locals);
+            LoadOperand(access.Index, method, locals, writeLine);
+            instructions.Add(CilOpCodes.Ldelema, elementType.ToTypeSignature().ToTypeDefOrRef());
+
+            foreach (var field in elementPath)
+                instructions.Add(CilOpCodes.Ldfld, field.ToFieldDescriptor());
+
+            return true;
+        }
+
+        if (memory.Base is not LocalVariable owner)
             return false;
 
         try
@@ -1249,9 +1271,39 @@ public static class IlGenerator
     }
 
     private static bool TryEmitFieldStore(MemoryOperand memory, MethodDefinition method,
-        Dictionary<LocalVariable, CilLocalVariable> locals, LocalRetyper? retyper, CilInstructionCollection instructions)
+        Dictionary<LocalVariable, CilLocalVariable> locals, LocalRetyper? retyper, CilInstructionCollection instructions,
+        IMethodDescriptor? writeLine = null)
     {
-        if (memory.Scale != 0 || memory.Index != null || memory.Base is not LocalVariable owner)
+        if (memory.Scale != 0 || memory.Index != null)
+            return false;
+
+        // Same shape as the load, but stfld wants the value parked under the element address
+        if (memory.Base is ArrayAccess access)
+        {
+            var elementType = GetArrayElementType(access.Array, null);
+
+            if (elementType is null || writeLine is null
+                || ResolveFieldPath(elementType, memory.Addend) is not { Count: > 0 } elementPath)
+                return false;
+
+            var targetField = elementPath[^1];
+            var scratch = new CilLocalVariable(targetField.FieldType.ToTypeSignature());
+            method.CilMethodBody!.LocalVariables.Add(scratch);
+
+            instructions.Add(CilOpCodes.Stloc, scratch);
+            LoadLocal(access.Array, method, locals);
+            LoadOperand(access.Index, method, locals, writeLine);
+            instructions.Add(CilOpCodes.Ldelema, elementType.ToTypeSignature().ToTypeDefOrRef());
+
+            for (var i = 0; i < elementPath.Count - 1; i++)
+                instructions.Add(CilOpCodes.Ldflda, elementPath[i].ToFieldDescriptor());
+
+            instructions.Add(CilOpCodes.Ldloc, scratch);
+            instructions.Add(CilOpCodes.Stfld, targetField.ToFieldDescriptor());
+            return true;
+        }
+
+        if (memory.Base is not LocalVariable owner)
             return false;
 
         try
@@ -1396,7 +1448,7 @@ public static class IlGenerator
                 }
 
                 // [byref/object + constant offset] is a member write through a struct pointer
-                if (TryEmitFieldStore(memory, method, locals, retyper, instructions))
+                if (TryEmitFieldStore(memory, method, locals, retyper, instructions, writeLine))
                     break;
 
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic(DescribeMemoryAccess(memory, true, retyper)));

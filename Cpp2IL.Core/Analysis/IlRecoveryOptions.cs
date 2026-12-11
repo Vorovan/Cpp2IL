@@ -172,6 +172,9 @@ public sealed class LocalRetyper(MethodAnalysisContext method)
     /// <summary>The parsed image, so the generator can say what a constant address actually holds.</summary>
     public Il2CppBinary Binary => method.AppContext.Binary;
 
+    /// <summary>The application context, for the metadata tables the generator's diagnostics ask about.</summary>
+    public Model.Contexts.ApplicationAnalysisContext AppContext => method.AppContext;
+
     /// <summary>
     /// Called at every use site that carries a managed type, with the operand loaded there.
     /// </summary>

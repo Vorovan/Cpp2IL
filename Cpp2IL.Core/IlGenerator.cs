@@ -406,7 +406,18 @@ public static class IlGenerator
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
                     if (instruction.Operands[0] is Immediate targetAddress)
-                        instructions.Add(CilOpCodes.Ldstr, $"Method not found @{targetAddress.UnsignedValue:X}");
+                    {
+                        // A target that is a known method pointer still tells the reader what is called, even
+                        // when no analysed body sits at that exact address. The lookup is nullable: an address
+                        // that is not a method pointer at all has no list, and an extension method on it throws.
+                        var callee = retyper?.AppContext.LibCpp2IlContext
+                            .GetManagedMethodImplementationsAtAddress(targetAddress.UnsignedValue)
+                            is { Count: > 0 } implementations ? implementations[0] : null;
+
+                        instructions.Add(CilOpCodes.Ldstr, callee?.GlobalKey is { } name
+                            ? $"Call to {name} at 0x{targetAddress.UnsignedValue:X} (no analysed body at this pointer)"
+                            : $"Method not found @0x{targetAddress.UnsignedValue:X}");
+                    }
                     else // Probably key function. Just the target, the full operand dump is huge and blows the 16MB #US heap limit
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown call target operand: {instruction.Operands[0]}"));
 

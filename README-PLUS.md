@@ -417,6 +417,36 @@ in two ways that no metric would reveal:
 A conversion that is wrong does not show up as a metric — it shows up as wrong code — so it is not worth
 doing without a frame model, which is the same missing piece as §15.
 
+### 25. Calling a method that has no analysed body: name it, do not invent it
+`Method not found @0x…` was 115 268 sites. A probe at the emission point asked whether the address is a
+known method pointer in the metadata even though no analysed method sits there: of 100 000 sampled sites,
+**43 345 (43 %)** are.
+
+Two attempts to *resolve* those calls were measured and both failed:
+
+- post-hoc in `MetadataResolver`, resolving the definition behind the pointer: **+12 260** `Expected …`
+  comments and three methods turned into exception bodies. The reason is structural — the lifter built
+  this call against the unmanaged convention, which lays out every argument register, so the operand count
+  never matches any signature. (The first version of that pass also crashed: `FirstOrDefault()` is an
+  extension method and the lookup is nullable, so an address that is not a pointer threw
+  `ArgumentNullException` inside generation.)
+- at lift time, via `ResolveContextForMethod(definition)`: **−2 notes**. Those definitions have no analysis
+  context at all, so the fallback is a no-op. Dropped.
+
+What was kept is the honest half: when the address is a known method pointer, say what is called.
+
+```
+Call to Vector3i..ctor() at 0x1806051E0 (no analysed body at this pointer)
+```
+
+`Method not found` 115 268 → 65 888, and 49 376 sites now name their callee. The remainder are addresses
+that are not method pointers at all — native code, §20.
+
+One measurement from this work was a false signal worth recording: an intermediate run reported notes
+363 390 → 97 877 and decompiled lines 5 018 096 → 3 066 750. That was not improvement — the crashing pass
+had replaced method bodies with exception text, so there was less code left to describe. It was caught by
+reading one method's body, not by the metrics.
+
 ## Measured effect
 
 Target: BLOCKADE Classic (Steam), Unity `6000.6.4f1`, IL2CPP metadata v108, `GameAssembly.dll`
@@ -437,9 +467,10 @@ Full tree (22 894 `.cs`), baseline `e57e5d5` → plus (this branch):
 | `Stack state not settling` | 3 | **0** | −3 |
 | `Unmanaged memory load` placeholders | 259 818 | 89 841 | **−169 977** |
 | static field accesses resolved by name | 0 | **41 574** | see §19 |
+| calls named by their method pointer | 0 | **49 376** | see §25 |
 | `Not implemented instruction` | — | **4 205** | was 9 701, see §21 |
 | indirect (virtual) calls resolved to a method | 0 | **18 676** | 31 831 → 13 155 left, see §23 |
-| `Method not found` (native code, no symbol) | — | 115 309 | see §20, §22 |
+| `Method not found` (not a method pointer: native code) | — | 65 888 | was 115 268, see §20, §25 |
 | `NoteDecompilerIssue` calls | 421 890 | 363 390 | −58 500 |
 | `decompile errors` / stub bodies | 0 / 0 | 0 / 0 | — |
 

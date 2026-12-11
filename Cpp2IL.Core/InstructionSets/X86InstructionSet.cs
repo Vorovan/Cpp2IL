@@ -642,30 +642,27 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     ? target
                     : ResolveThunkTarget(context.AppContext, target) ?? target;
 
+                // The analysed methods at the call target. Definitions behind a pointer that has no analysed
+                // method of its own were measured and dropped: ResolveContextForMethod returns null for them,
+                // because Cpp2IL never created a context for those definitions, so the fallback changed nothing.
+                var possibleMethods = context.AppContext.MethodsByAddress.TryGetValue(callTarget, out var direct) ? direct : null;
+
                 if (instruction.Op0Kind == OpKind.Register || instruction.Op0Kind == OpKind.Memory)
                 {
                     AddIndirectCall(instruction);
                 }
-                else if (context.AppContext.MethodsByAddress.TryGetValue(callTarget, out var possibleMethods))
+                else if (possibleMethods is { Count: > 0 })
                 {
+                    MethodAnalysisContext chosen;
+
                     if (possibleMethods.Count == 1)
-                    {
-                        ISIL.Instruction call;
-
-                        if (possibleMethods[0].IsVoid)
-                            call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(callTarget));
-                        else
-                            call = Add(instruction.IP, ISIL.OpCode.Call, Imm(callTarget), CallingConventions.ReturnRegister(possibleMethods[0]));
-
-                        call.AddOperands(CallingConventions.ResolveForManaged(possibleMethods[0]));
-                        call.ImplicitDefinition = ReturnRegisterClobberedBy(possibleMethods[0]);
-                    }
+                        chosen = possibleMethods[0];
                     else
                     {
-                        MethodAnalysisContext ctx = null!;
+                        // Very naive approach, folds with structs in parameters if GCC is used
+                        chosen = null!;
                         var lpars = -1;
 
-                        // Very naive approach, folds with structs in parameters if GCC is used:
                         foreach (var method in possibleMethods)
                         {
                             var pars = method.Parameters.Count;
@@ -673,23 +670,20 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                             if (pars > lpars)
                             {
                                 lpars = pars;
-                                ctx = method;
+                                chosen = method;
                             }
                         }
-
-                        // On post-analysis, you can discard methods according to the registers used, see CallingConventions.
-                        // This is less effective on GCC because MSVC doesn't overlap registers.
-
-                        ISIL.Instruction call;
-
-                        if (ctx.IsVoid)
-                            call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(callTarget));
-                        else
-                            call = Add(instruction.IP, ISIL.OpCode.Call, Imm(callTarget), CallingConventions.ReturnRegister(ctx));
-
-                        call.AddOperands(CallingConventions.ResolveForManaged(ctx));
-                        call.ImplicitDefinition = ReturnRegisterClobberedBy(ctx);
                     }
+
+                    ISIL.Instruction call;
+
+                    if (chosen.IsVoid)
+                        call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(callTarget));
+                    else
+                        call = Add(instruction.IP, ISIL.OpCode.Call, Imm(callTarget), CallingConventions.ReturnRegister(chosen));
+
+                    call.AddOperands(CallingConventions.ResolveForManaged(chosen));
+                    call.ImplicitDefinition = ReturnRegisterClobberedBy(chosen);
                 }
                 else
                 {

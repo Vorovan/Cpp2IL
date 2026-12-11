@@ -238,12 +238,22 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Movd: // Mov but specifically dword
             case Mnemonic.Movq: // Mov but specifically qword
             case Mnemonic.Movdqa: // Movaps but multiple integers at once in theory
-            case Mnemonic.Cvtdq2ps: // Technically a convert double to single, but for analysis purposes we can just treat it as a move
-            case Mnemonic.Cvtps2pd: // same, but float to double
-            case Mnemonic.Cvtdq2pd: // int to double
-            case Mnemonic.Cvtpd2ps: // double to float
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                break;
+
+            // These carry a numeric change, not a register copy: lifting them as moves is what leaves an
+            // integer where a float was demanded, and the reader sees "Expected F4, but got I4".
+            case Mnemonic.Cvtdq2ps: // int32 -> single
+            case Mnemonic.Cvtpd2ps: // double -> single
+                Add(instruction.IP, ISIL.OpCode.Convert, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1),
+                    context.AppContext.SystemTypes.SystemSingleType);
+                break;
+
+            case Mnemonic.Cvtdq2pd: // int64 -> double
+            case Mnemonic.Cvtps2pd: // single -> double
+                Add(instruction.IP, ISIL.OpCode.Convert, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1),
+                    context.AppContext.SystemTypes.SystemDoubleType);
                 break;
             case Mnemonic.Movss: // scalar single - as a move, but a load from a constant address is a float literal
             case Mnemonic.Movsd: // scalar double

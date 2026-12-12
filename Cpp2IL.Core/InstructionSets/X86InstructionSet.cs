@@ -244,6 +244,17 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
         switch (instruction.Mnemonic)
         {
+            // additive word read: the original read stays exactly as it was, and the second byte becomes its
+            // own definition - the unpack pass is what will read it
+            case Mnemonic.Movzx when instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() == 2
+                                     && ConvertOperand(instruction, 1) is ISIL.MemoryOperand { Base: { } sourceBase }:
+            {
+                Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, $"wordhi_{instruction.IP}"),
+                    new ISIL.MemoryOperand(sourceBase, null, ((ISIL.MemoryOperand)ConvertOperand(instruction, 1)).Addend + 1, 0));
+                break;
+            }
+
             case Mnemonic.Mov:
             case Mnemonic.Movzx: // For all intents and purposes we don't care about zero-extending
             case Mnemonic.Movsx: // move with sign-extendign

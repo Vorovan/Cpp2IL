@@ -396,6 +396,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // then eliminate the now-dead flag computations. Both run in SSA form, where each
         // flag/temporary has a single, version-stable definition.
         FlagConditionRecovery.Run(this);
+        UnpackRecovery.Run(this);
         ProbeDump.Capture(this, "pre-dce");
         DeadCodeEliminator.Run(this);
 

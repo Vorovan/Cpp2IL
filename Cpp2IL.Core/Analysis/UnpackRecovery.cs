@@ -27,7 +27,10 @@ public static class UnpackRecovery
 
     private static readonly Dictionary<string, int> Refusals = new();
     private static int candidates;
+    private static int emitted;
     private static bool reported;
+
+    private static readonly string? ActiveGate = Environment.GetEnvironmentVariable("CPP2IL_UNPACK_ACTIVE");
 
     /// <summary>The mask the idiom uses. A smaller mask would mean a narrower field, which is not this case.</summary>
     private const long ExpectedMask = 255;
@@ -85,6 +88,8 @@ public static class UnpackRecovery
         foreach (var block in cfg.Blocks)
             for (var index = 0; index < block.Instructions.Count; index++)
                 positions[block.Instructions[index]] = (block, index);
+
+        var pending = new List<(Block Block, int At, Instruction Instruction)>();
 
         foreach (var instruction in instructions)
         {
@@ -165,7 +170,32 @@ public static class UnpackRecovery
 
             Record(method, instruction, store, pair, definingBlock, reachable, read);
 
-    }
+            if (ActiveGate is { Length: > 0 } && positions.TryGetValue(instruction, out var position))
+            {
+                // the conversion needs a value to land in, so a local is created for it; it is defined once and
+                // read once in the same block, which is what keeps it out of the phi placement
+                var name = $"unpack_hi_{store.Addend}_{instruction.Index}";
+                var converted = new LocalVariable(name, new Register(null, name));
+
+                // the write goes straight after the store it completes, so the components keep the order the
+                // binary writes them in rather than being pushed to the end of the block
+                pending.Add((position.Block, position.Index + 1,
+                    new Instruction(instruction.Index, OpCode.Move,
+                        new MemoryOperand(store.Base, store.Index, store.Addend + 4, store.Scale), converted)));
+
+                pending.Add((position.Block, position.Index + 1,
+                    new Instruction(instruction.Index, OpCode.Convert, converted, pair.Local,
+                        method.AppContext.SystemTypes.SystemSingleType)));
+            }
+        }
+
+        // applied after the walk, and highest position first: an insertion shifts everything after it, so
+        // working backwards keeps the recorded positions valid
+        foreach (var (block, at, instruction) in pending.OrderByDescending(entry => entry.At))
+        {
+            block.Instructions.Insert(Math.Min(at, block.Instructions.Count), instruction);
+            emitted++;
+        }
     }
 
     /// <summary>Copies are followed far enough to cross the register shuffling a lifted sequence produces.</summary>
@@ -321,7 +351,7 @@ public static class UnpackRecovery
             {
                 var lines = new List<string>
                 {
-                    $"candidates={candidates}",
+                    $"candidates={candidates}  emitted={emitted}",
                     string.Empty,
                     "refusals by step:",
                 };

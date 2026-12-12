@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Reflection;
@@ -352,6 +353,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     [MemberNotNull(nameof(ConvertedIsil))]
     public void Analyze()
     {
+        // the probe measures the analysis it wraps, so the clock starts before anything else runs
+        _probeWatch = ProbeDump.Enabled ? Stopwatch.StartNew() : null;
+
         if (MaxMethodSizeBytes != -1 && RawBytes.Length > MaxMethodSizeBytes)
         {
             Logger.WarnNewline($"Method {FullName} is too big ({RawBytes.Length} bytes), skipping analysis.");
@@ -392,6 +396,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // then eliminate the now-dead flag computations. Both run in SSA form, where each
         // flag/temporary has a single, version-stable definition.
         FlagConditionRecovery.Run(this);
+        ProbeDump.Capture(this, "pre-dce");
         DeadCodeEliminator.Run(this);
 
         // Resolve call targets, strings and getters, then run the combined type-propagation and
@@ -465,7 +470,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         DeadCodeEliminator.Run(this);
 
         LocalVariables.RemoveUnused(this);
+
+        ProbeDump.Capture(this, "post-dce");
+        ProbeDump.Summarise(this, "post-dce", _probeWatch?.ElapsedMilliseconds ?? 0);
     }
+
+    private Stopwatch? _probeWatch;
+
+    /// <summary>Set once by the probe at its first phase, so the limit counts methods rather than snapshots.</summary>
+    internal bool ProbeDumpAllowed;
 
     public void AddWarning(string warning) => AnalysisWarnings.Add(warning);
 

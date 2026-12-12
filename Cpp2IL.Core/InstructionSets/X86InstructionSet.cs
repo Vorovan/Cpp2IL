@@ -86,8 +86,15 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
             if (targetIndex == -1)
             {
+                // Control leaves this method, so this is a tail call. Naming the target when the image knows
+                // it tells the reader where the branch actually goes instead of leaving a bare address.
+                var target = context.AppContext.LibCpp2IlContext.MethodsByPtr
+                    .GetValueOrDefault(targetAddress)?.FirstOrDefault();
+
                 instruction.OpCode = ISIL.OpCode.Invalid;
-                instruction.SetOperands(new ISIL.StringLiteral($"Jump target not found in method: 0x{targetAddress:X4}"));
+                instruction.SetOperands(new ISIL.StringLiteral(target is null
+                    ? $"Jump target not found in method: 0x{targetAddress:X4}"
+                    : $"Tail call to {target.GlobalKey ?? "an unknown method"} at 0x{targetAddress:X4}"));
                 continue;
             }
 

@@ -173,8 +173,25 @@ public static class LocalVariables
                 usedLocals.Add(definedVar);
         }
 
+        // An instruction's sources name the operand itself, not what sits inside it, so a local reached
+        // through a memory operand - including one nested in an array element - would look unused and be
+        // dropped, leaving the generator unable to find it
+        foreach (var instruction in cfg.Instructions)
+            foreach (var operand in instruction.Operands)
+                foreach (var local in NestedLocals(operand))
+                    usedLocals.Add(local);
+
         method.Locals.RemoveAll(x => !usedLocals.Contains(x));
     }
+
+    private static IEnumerable<LocalVariable> NestedLocals(IOperand? operand) => operand switch
+    {
+        LocalVariable direct => [direct],
+        MemoryOperand memory => NestedLocals(memory.Base).Concat(NestedLocals(memory.Index)),
+        ArrayAccess access => NestedLocals(access.Array).Concat(NestedLocals(access.Index)),
+        AddressOf { Target: LocalVariable addressed } => [addressed],
+        _ => []
+    };
 
     private static List<Register> GetRegisters(Instruction instruction)
     {

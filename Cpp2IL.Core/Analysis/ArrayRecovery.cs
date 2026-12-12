@@ -58,7 +58,9 @@ public static class ArrayRecovery
                 // An access at an element's exact start that carries a value narrower than the element is
                 // that element's first field - the packed stores in this game write .x and .y that way. A
                 // value of the element type is the element itself, so the value's type has to say so first.
-                if (memory.Index == null && memory.Scale == 0
+                // i == 0 rather than a reference check: MemoryOperand is a struct, so two copies of it never
+                // compare equal by reference
+                if (i == 0 && memory.Index == null && memory.Scale == 0
                     && ElementStartFieldStore(instruction, memory, array, arrayType, pointerSize) is { } startAccess)
                 {
                     instruction.SetOperand(i, startAccess);
@@ -204,8 +206,8 @@ public static class ArrayRecovery
     private static IOperand? ElementStartFieldStore(Instruction instruction, MemoryOperand memory, LocalVariable array,
         SzArrayTypeAnalysisContext arrayType, int pointerSize)
     {
-        if (instruction is not { OpCode: OpCode.Move, Operands: [MemoryOperand stored, LocalVariable { Type: { } valueType }] }
-            || !ReferenceEquals(stored, memory))
+        // the caller only reaches this for operand 0, so a Move here is the store form: [memory] <- value
+        if (instruction is not { OpCode: OpCode.Move, Operands: [_, LocalVariable valueTypeLocal] })
             return null;
 
         var elementType = arrayType.ElementType;
@@ -215,10 +217,11 @@ public static class ArrayRecovery
             return null;
 
         // narrower than the element means it cannot be the element, so it has to be the field at offset zero
-        return TypeSizes.UnboxedSize(valueType, pointerSize) >= elementSize
+        return valueTypeLocal.Type is not { } valueType || TypeSizes.UnboxedSize(valueType, pointerSize) >= elementSize
             ? null
             : new MemoryOperand(new ArrayAccess(array, new Immediate(0)), null, 0, 0);
     }
+
 
     // [array + header + i*stride + fieldOffset] names a field of element i, which no single array op
     // expresses - the generator reaches the element address and loads the field off it.

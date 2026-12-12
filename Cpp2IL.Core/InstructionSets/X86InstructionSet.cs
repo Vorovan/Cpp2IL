@@ -57,8 +57,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var instructions = new List<ISIL.Instruction>();
         var addresses = new List<ulong>();
 
+        // one set per method: which registers are known zero right now, until something writes them
+        var zeroedRegisters = new HashSet<string>();
+
         foreach (var instruction in X86Utils.Iterate(context))
-            ConvertInstructionStatement(instruction, instructions, addresses, context);
+            ConvertInstructionStatement(instruction, instructions, addresses, context, zeroedRegisters);
 
         // Add return if the function doesn't end with one already
         if (instructions.Count > 0 && instructions[^1].OpCode != ISIL.OpCode.Return)
@@ -203,12 +206,17 @@ public class X86InstructionSet : Cpp2IlInstructionSet
     internal List<ISIL.Instruction> GetIsilFromInstruction(Instruction instruction)
     {
         var instructions = new List<ISIL.Instruction>();
-        ConvertInstructionStatement(instruction, instructions, [], null!);
+        ConvertInstructionStatement(instruction, instructions, [], null!, []);
         return instructions;
     }
 
-    private void ConvertInstructionStatement(Instruction instruction, List<ISIL.Instruction> instructions, List<ulong> addresses, MethodAnalysisContext context)
+    private void ConvertInstructionStatement(Instruction instruction, List<ISIL.Instruction> instructions, List<ulong> addresses,
+        MethodAnalysisContext context, HashSet<string> zeroedRegisters)
     {
+        // anything written to a register ends its zero, so the unpack below never trusts a stale entry
+        if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind != OpKind.Register)
+            zeroedRegisters.Remove(X86Utils.GetRegisterName(instruction.Op0Register));
+
         var callNoReturn = false;
         int operandSize;
 
@@ -371,7 +379,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Xor:
             case Mnemonic.Xorps: //xorps is just floating point xor
                 if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
+                {
+                    // a register zeroed here stays zero until something writes it, and the unpack below asks
+                    zeroedRegisters.Add(X86Utils.GetRegisterName(instruction.Op0Register));
                     Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), Imm(0));
+                }
                 else
                     Add(instruction.IP, ISIL.OpCode.Xor, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                 break;
@@ -1090,6 +1102,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 // So we'll emit an ISIL nop for it.
                 Add(instruction.IP, ISIL.OpCode.Nop);
                 break;
+            // punpcklbw against a zeroed register is the first half of the unpack idiom that spreads the low
+            // bytes of a loaded value into separate lanes. What the consumer reads afterwards is the low byte,
+            // so that is what has to survive; the packed upper lane has no single value to travel in.
+            case Mnemonic.Punpcklbw when instruction.Op1Kind == OpKind.Register
+                                         && zeroedRegisters.Contains(X86Utils.GetRegisterName(instruction.Op1Register)):
+                Add(instruction.IP, ISIL.OpCode.And, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), Imm(0xFF));
+                break;
+
             default:
                 Add(instruction.IP, ISIL.OpCode.NotImplemented,
                     new ISIL.StringLiteral(PackedSemantics(instruction) is { } semantics

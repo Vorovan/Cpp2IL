@@ -85,6 +85,10 @@ public static class DeadCodeEliminator
                 case MemoryOperand memory:
                     if (memory.Base is LocalVariable baseLocal)
                         yield return baseLocal;
+                    // an element access as the base reads the array behind it, so that load is not dead either
+                    if (memory.Base is ArrayAccess baseElement)
+                        foreach (var used in ArrayAccessLocals(baseElement))
+                            yield return used;
                     if (memory.Index is LocalVariable indexLocal)
                         yield return indexLocal;
                     break;

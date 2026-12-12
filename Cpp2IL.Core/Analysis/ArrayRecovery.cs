@@ -32,6 +32,7 @@ public static class ArrayRecovery
     private static void RecoverAccesses(MethodAnalysisContext method)
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var definitions = SingleDefinitions(method.ControlFlowGraph!);
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -61,7 +62,8 @@ public static class ArrayRecovery
                 // i == 0 rather than a reference check: MemoryOperand is a struct, so two copies of it never
                 // compare equal by reference
                 if (i == 0 && memory.Index == null && memory.Scale == 0
-                    && ElementStartFieldStore(instruction, memory, array, arrayType, pointerSize) is { } startAccess)
+                    && ElementStartFieldStore(instruction, memory, array, arrayType, pointerSize, definitions)
+                        is { } startAccess)
                 {
                     instruction.SetOperand(i, startAccess);
                     continue;
@@ -204,7 +206,7 @@ public static class ArrayRecovery
     }
 
     private static IOperand? ElementStartFieldStore(Instruction instruction, MemoryOperand memory, LocalVariable array,
-        SzArrayTypeAnalysisContext arrayType, int pointerSize)
+        SzArrayTypeAnalysisContext arrayType, int pointerSize, Dictionary<LocalVariable, Instruction?> definitions)
     {
         // the caller only reaches this for operand 0, so a Move here is the store form: [memory] <- value
         if (instruction is not { OpCode: OpCode.Move, Operands: [_, LocalVariable valueTypeLocal] })
@@ -213,13 +215,26 @@ public static class ArrayRecovery
         var elementType = arrayType.ElementType;
         var elementSize = MetadataElementSize(elementType, pointerSize);
 
-        if (elementSize <= 0 || memory.Addend != ElementsOffset(pointerSize))
+        if (elementSize <= 0)
             return null;
 
+        // any element's first field sits at header + index * stride, not only at the first element's
+        var delta = memory.Addend - ElementsOffset(pointerSize);
+
+        if (delta < 0 || delta % elementSize != 0)
+            return null;
+
+        // the width of a converted value travels with the conversion, not with the local it lands in
+        var valueType = valueTypeLocal.Type
+                        ?? (definitions.TryGetValue(valueTypeLocal, out var producing)
+                            && producing is { OpCode: OpCode.Convert, Operands.Count: > 2 }
+                                ? producing.Operands[2] as TypeAnalysisContext
+                                : null);
+
         // narrower than the element means it cannot be the element, so it has to be the field at offset zero
-        return valueTypeLocal.Type is not { } valueType || TypeSizes.UnboxedSize(valueType, pointerSize) >= elementSize
+        return valueType is null || TypeSizes.UnboxedSize(valueType, pointerSize) >= elementSize
             ? null
-            : new MemoryOperand(new ArrayAccess(array, new Immediate(0)), null, 0, 0);
+            : new MemoryOperand(new ArrayAccess(array, new Immediate(delta / elementSize)), null, 0, 0);
     }
 
 

@@ -17,6 +17,9 @@ public static class FloatLiteralRecovery
         {
             if (instruction.OpCode == OpCode.Move && instruction.Operands is [FieldReference field, _])
                 TryConvert(instruction, 1, field.Field.FieldType);
+            else if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand memory, _]
+                     && IlGenerator.NestedMemberType(memory) is { } member)
+                TryConvert(instruction, 1, member);
             else if (instruction.IsCall && instruction.Operands is [MethodAnalysisContext target, ..])
                 ConvertArguments(instruction, target);
         }

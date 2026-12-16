@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
@@ -262,4 +264,23 @@ public class StackAnalyzer
     }
 
     private static string NameForSlot(StackOffset offset) => offset.Offset < 0 ? $"stack_-{-offset.Offset:X}" : $"stack_{offset.Offset:X}";
+
+    /// <summary>
+    /// The offset of the stack slot a register stands for, once <see cref="Analyze"/> has replaced slots with registers.
+    /// </summary>
+    internal static bool TryGetSlotOffset(Register register, out int offset)
+    {
+        offset = 0;
+
+        if (register.Name is not { } name || !name.StartsWith("stack_", StringComparison.Ordinal))
+            return false;
+
+        var negative = name.Length > 6 && name[6] == '-';
+
+        if (!int.TryParse(name.Substring(negative ? 7 : 6), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out offset))
+            return false;
+
+        offset = negative ? -offset : offset;
+        return true;
+    }
 }

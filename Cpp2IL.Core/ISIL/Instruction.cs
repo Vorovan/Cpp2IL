@@ -11,6 +11,11 @@ public class Instruction : IOperand
 {
     public int Index;
 
+    /// <summary>
+    /// Bytes of the memory or stack slot access this was lifted from, 0 when unknown.
+    /// </summary>
+    public int AccessWidth;
+
     public OpCode OpCode
     {
         get;
@@ -112,6 +117,7 @@ public class Instruction : IOperand
             case OpCode.CheckGreaterOrEqual:
             case OpCode.CheckLessOrEqual:
             case OpCode.Convert:
+            case OpCode.Pack:
             case OpCode.Newobj:
             case OpCode.Box:
                 if (newDestination != null)
@@ -162,6 +168,8 @@ public class Instruction : IOperand
                 or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
                 => [_operands[2], _operands[1]],
+
+            OpCode.Pack => _operands.Skip(1).ToList(),
 
             OpCode.Call => _operands.Skip(2).ToList(),
 

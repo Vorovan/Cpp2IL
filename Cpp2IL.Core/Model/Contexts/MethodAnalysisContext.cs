@@ -384,6 +384,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         StackAnalyzer.Analyze(this);
 
+        // Values put together in stack memory have to be tied to their parts while those are still plain slots
+        StackAggregateRecovery.Run(this);
+
         // Dominator info must be computed after stack analysis, which removes unreachable/empty
         // blocks and would otherwise leave the dominator tree out of sync with the graph SSA sees.
         DominatorInfo = new DominatorInfo(ControlFlowGraph);
@@ -451,6 +454,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // several definitions merging at a join here, so this pass propagates conservatively), then
         // drop dead locals.
         Simplifier.Simplify(this);
+
+        // Types are settled by now, so the values packed together can be written out field by field
+        StackAggregateRecovery.Lower(this);
 
         // Fix float literals
         FloatLiteralRecovery.Run(this);

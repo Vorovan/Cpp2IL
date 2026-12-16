@@ -12,6 +12,7 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using LibCpp2IL;
+using Cpp2IL.Core.Utils;
 using Cpp2IL.Core.Utils.AsmResolver;
 
 namespace Cpp2IL.Core;
@@ -324,6 +325,12 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Stelem, stored.ToTypeSignature().ToTypeDefOrRef());
                     break;
                 }
+
+                // A member reached through a memory operand is the same again: address first, then the value
+                if (instruction.Operands[0] is MemoryOperand member && !IsPlainDereference(member)
+                    && TryEmitFieldStore(member, method, locals, retyper, instructions, writeLine,
+                        () => LoadOperand(instruction.Operands[1], method, locals, writeLine, DestinationType(member), retyper)))
+                    break;
 
                 LoadOperand(instruction.Operands[1], method, locals, writeLine, DestinationType(instruction.Operands[0]), retyper);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper, SourceType(instruction.Operands[1], context));
@@ -712,6 +719,9 @@ public static class IlGenerator
         };
     }
 
+    private static bool IsThirtyTwoBitInteger(TypeAnalysisContext type) =>
+        type.FullName is "System.Int32" or "System.UInt32" || type.IsEnumType && TypeSizes.ScalarSize(type) == 4;
+
     private static void LoadOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
         TypeAnalysisContext? expectedType = null, LocalRetyper? retyper = null)
@@ -747,6 +757,10 @@ public static class IlGenerator
         {
             case Immediate { Value: >= int.MinValue and <= int.MaxValue } immediate:
                 instructions.Add(CilOpCodes.Ldc_I4, (int)immediate.Value);
+                break;
+            // a 32-bit pattern read as unsigned (an int field set to -1 shows up as 4294967295) is still a 32-bit value
+            case Immediate { Value: > int.MaxValue and <= uint.MaxValue } pattern when expectedType is { } narrow && IsThirtyTwoBitInteger(narrow):
+                instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)pattern.Value));
                 break;
             case Immediate immediate:
                 instructions.Add(CilOpCodes.Ldc_I8, immediate.Value);
@@ -821,8 +835,7 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 break;
             case MemoryOperand memory:
-                if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2)
+                if (IsPlainDereference(memory) && memory.Base is LocalVariable local2)
                 {
                     // [structPtr] read as a single value is the first field of the struct, not the struct
                     if (expectedType is { } demanded && IsFirstFieldValueAccess(local2.Type, demanded, out var firstField))
@@ -1037,8 +1050,35 @@ public static class IlGenerator
             LocalVariable local => local.Type,
             FieldReference field => field.Field.FieldType,
             ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
+            MemoryOperand memory => NestedMemberType(memory),
             _ => null
         };
+
+    // [local] is the local itself seen through its pointer, unless the access is as narrow as a member nested at the start of it
+    private static bool IsPlainDereference(MemoryOperand memory) =>
+        memory is { Index: null, Addend: 0, Scale: 0, Base: LocalVariable } && NestedMemberType(memory) == null;
+
+    /// <summary>
+    /// The type of the member named by a memory operand that field resolution leaves alone, the member being
+    /// nested in a struct. Null for anything else.
+    /// </summary>
+    internal static TypeAnalysisContext? NestedMemberType(MemoryOperand memory)
+    {
+        if (memory.Index != null || memory.Scale != 0)
+            return null;
+
+        var (owner, inElement) = memory.Base switch
+        {
+            LocalVariable local => (local.Type, false),
+            ArrayAccess access => (GetArrayElementType(access.Array, null), true),
+            _ => (null, false)
+        };
+
+        // a single step from a local is field resolution's business, and [local + 0] is the dereference itself
+        return ResolveFieldPath(owner, memory.Addend, memory.Width) is { } path && (path.Count > 1 || inElement)
+            ? path[^1].FieldType
+            : null;
+    }
 
     /// <summary>
     /// The field a memory operand's offset points at, as a path. il2cpp passes structs as pointers and
@@ -1130,7 +1170,8 @@ public static class IlGenerator
         return bytes;
     }
 
-    private static List<FieldAnalysisContext>? ResolveFieldPath(TypeAnalysisContext? baseType, long addend, int depth = 0)
+    // width is how many bytes the access reads or writes, 0 when that is not known
+    private static List<FieldAnalysisContext>? ResolveFieldPath(TypeAnalysisContext? baseType, long addend, long width, int depth = 0)
     {
         if (baseType is null || addend < 0 || depth > 4)
             return null;
@@ -1151,13 +1192,19 @@ public static class IlGenerator
         foreach (var (field, offset) in offsets)
         {
             if (offset == addend)
+            {
+                if (depth < 4 && TypeSizes.IsFirstMemberAccess(field.FieldType, width)
+                    && ResolveFieldPath(field.FieldType, 0, width, depth + 1) is { } firstMember)
+                    return [field, .. firstMember];
+
                 return [field];
+            }
 
             if (depth >= 4)
                 continue;
 
             if (offset < addend && field.FieldType is { IsValueType: true } nestedType && !nestedType.IsEnumType
-                && ResolveFieldPath(nestedType, addend - offset, depth + 1) is { } innerPath)
+                && ResolveFieldPath(nestedType, addend - offset, width, depth + 1) is { } innerPath)
             {
                 var path = new List<FieldAnalysisContext> { field };
                 path.AddRange(innerPath);
@@ -1228,7 +1275,7 @@ public static class IlGenerator
             var elementType = GetArrayElementType(access.Array, null);
 
             if (elementType is null || writeLine is null
-                || ResolveFieldPath(elementType, memory.Addend) is not { Count: > 0 } elementPath)
+                || ResolveFieldPath(elementType, memory.Addend, memory.Width) is not { Count: > 0 } elementPath)
                 return false;
 
             LoadLocal(access.Array, method, locals);
@@ -1252,7 +1299,7 @@ public static class IlGenerator
                 && IsFirstFieldValueAccess(owner.Type, demanded, out var firstField))
                 path = [firstField];
             else
-                path = ResolveFieldPath(owner.Type, memory.Addend);
+                path = ResolveFieldPath(owner.Type, memory.Addend, memory.Width);
 
             if (path is not { Count: > 0 })
                 return false;
@@ -1270,9 +1317,10 @@ public static class IlGenerator
         }
     }
 
+    // With no loadValue the value is already on the stack
     private static bool TryEmitFieldStore(MemoryOperand memory, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, LocalRetyper? retyper, CilInstructionCollection instructions,
-        IMethodDescriptor? writeLine = null)
+        IMethodDescriptor? writeLine = null, Action? loadValue = null)
     {
         if (memory.Scale != 0 || memory.Index != null)
             return false;
@@ -1283,14 +1331,12 @@ public static class IlGenerator
             var elementType = GetArrayElementType(access.Array, null);
 
             if (elementType is null || writeLine is null
-                || ResolveFieldPath(elementType, memory.Addend) is not { Count: > 0 } elementPath)
+                || ResolveFieldPath(elementType, memory.Addend, memory.Width) is not { Count: > 0 } elementPath)
                 return false;
 
             var targetField = elementPath[^1];
-            var scratch = new CilLocalVariable(targetField.FieldType.ToTypeSignature());
-            method.CilMethodBody!.LocalVariables.Add(scratch);
+            loadValue ??= ParkStackTop(targetField.FieldType, method);
 
-            instructions.Add(CilOpCodes.Stloc, scratch);
             LoadLocal(access.Array, method, locals);
             LoadOperand(access.Index, method, locals, writeLine);
             instructions.Add(CilOpCodes.Ldelema, elementType.ToTypeSignature().ToTypeDefOrRef());
@@ -1298,7 +1344,7 @@ public static class IlGenerator
             for (var i = 0; i < elementPath.Count - 1; i++)
                 instructions.Add(CilOpCodes.Ldflda, elementPath[i].ToFieldDescriptor());
 
-            instructions.Add(CilOpCodes.Ldloc, scratch);
+            loadValue();
             instructions.Add(CilOpCodes.Stfld, targetField.ToFieldDescriptor());
             return true;
         }
@@ -1308,23 +1354,20 @@ public static class IlGenerator
 
         try
         {
-            if (ResolveFieldPath(owner.Type, memory.Addend) is not { Count: > 0 } path)
+            if (ResolveFieldPath(owner.Type, memory.Addend, memory.Width) is not { Count: > 0 } path)
                 return false;
 
             var targetField = path[^1];
 
-            // stfld wants the instance under the value, and the value is already on the stack: park it
-            var scratch = new CilLocalVariable(targetField.FieldType.ToTypeSignature());
-            method.CilMethodBody!.LocalVariables.Add(scratch);
-
-            instructions.Add(CilOpCodes.Stloc, scratch);
+            // stfld wants the instance under the value
+            loadValue ??= ParkStackTop(targetField.FieldType, method);
             LoadFieldOwner(owner, path[0].DeclaringType, method, locals, retyper, false);
 
             // intermediate members have to stay addresses, so the nested path is ldflda-terminated
             for (var i = 0; i < path.Count - 1; i++)
                 instructions.Add(CilOpCodes.Ldflda, path[i].ToFieldDescriptor());
 
-            instructions.Add(CilOpCodes.Ldloc, scratch);
+            loadValue();
             instructions.Add(CilOpCodes.Stfld, targetField.ToFieldDescriptor());
             return true;
         }
@@ -1332,6 +1375,16 @@ public static class IlGenerator
         {
             return false;
         }
+    }
+
+    // Moves the value on the stack into a temporary, returning the load that brings it back
+    private static Action ParkStackTop(TypeAnalysisContext type, MethodDefinition method)
+    {
+        var scratch = new CilLocalVariable(type.ToTypeSignature());
+        method.CilMethodBody!.LocalVariables.Add(scratch);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, scratch);
+
+        return () => method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloc, scratch);
     }
 
     /// <summary>
@@ -1439,8 +1492,7 @@ public static class IlGenerator
                 break;
 
             case MemoryOperand memory:
-                if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2)
+                if (IsPlainDereference(memory) && memory.Base is LocalVariable local2)
                 {
                     // Can pointer assignments just be ignored because it's C#? (Move [local], 123)
                     instructions.Add(CilOpCodes.Stloc, locals[local2]);

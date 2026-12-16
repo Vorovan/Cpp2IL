@@ -128,5 +128,13 @@ public enum OpCode
     /// <summary>
     /// Throws a new instance of the exception type described by op 1.
     /// </summary>
-    Throw
+    Throw,
+
+    /// <summary>
+    /// Builds a value out of its parts and moves it into op 1. When op 2 is a type, the value is that struct and
+    /// ops 3 onwards are its fields in offset order; otherwise ops 2 and 3 are the low and high halves of an
+    /// 8-byte value, and only the type op 1 turns out to have says what they are. Lowered to field stores by
+    /// StackAggregateRecovery once types are known.
+    /// </summary>
+    Pack
 }

@@ -60,8 +60,18 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         // one set per method: which registers are known zero right now, until something writes them
         var zeroedRegisters = new HashSet<string>();
 
-        foreach (var instruction in X86Utils.Iterate(context))
-            ConvertInstructionStatement(instruction, instructions, addresses, context, zeroedRegisters);
+        var body = X86Utils.Iterate(context).ToList();
+
+        // which bytes a SIMD unpack spreads into which lanes, worked out ahead so the lifting can keep them apart
+        var unpacks = X86UnpackLanes.Analyze(body);
+
+        foreach (var instruction in body)
+        {
+            if (unpacks.TryGetValue(instruction.IP, out var step))
+                ConvertUnpackStep(instruction, step, instructions, addresses, context, zeroedRegisters);
+            else
+                ConvertInstructionStatement(instruction, instructions, addresses, context, zeroedRegisters);
+        }
 
         // Add return if the function doesn't end with one already
         if (instructions.Count > 0 && instructions[^1].OpCode != ISIL.OpCode.Return)
@@ -219,11 +229,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
         var callNoReturn = false;
         int operandSize;
+        var accessWidth = AccessWidthOf(instruction);
 
         ISIL.Instruction Add(ulong address, ISIL.OpCode opCode, params List<ISIL.IOperand> operands)
         {
             addresses.Add(address);
-            var newInstruction = new ISIL.Instruction(instructions.Count, opCode, operands);
+            var newInstruction = new ISIL.Instruction(instructions.Count, opCode, operands) { AccessWidth = accessWidth };
             instructions.Add(newInstruction);
             return newInstruction;
         }
@@ -251,7 +262,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             {
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                 Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, $"wordhi_{instruction.IP}"),
-                    new ISIL.MemoryOperand(sourceBase, null, ((ISIL.MemoryOperand)ConvertOperand(instruction, 1)).Addend + 1, 0));
+                    new ISIL.MemoryOperand(sourceBase, null, ((ISIL.MemoryOperand)ConvertOperand(instruction, 1)).Addend + 1, 0) { Width = 1 });
                 break;
             }
 
@@ -1166,6 +1177,72 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         }
     }
 
+    // an instruction the unpack tracker has something to say about: the bytes it has to read on their own go
+    // first, while the registers the address is built from are still intact, and the extra lanes follow it
+    private void ConvertUnpackStep(Instruction instruction, X86UnpackLanes.Step step, List<ISIL.Instruction> instructions, List<ulong> addresses,
+        MethodAnalysisContext context, HashSet<string> zeroedRegisters)
+    {
+        void Add(ISIL.OpCode opCode, int accessWidth, params List<ISIL.IOperand> operands)
+        {
+            addresses.Add(instruction.IP);
+            instructions.Add(new ISIL.Instruction(instructions.Count, opCode, operands) { AccessWidth = accessWidth });
+        }
+
+        foreach (var (into, offset) in step.ByteLoads)
+        {
+            var source = (ISIL.MemoryOperand)ConvertOperand(instruction, 1);
+
+            if (offset != 0 && source is { Index: { } index, Scale: 1 })
+            {
+                // base[index + 1] is still an element access, base[index + address + 1] is not one
+                var further = new ISIL.Register(null, $"{into.Name}_index");
+                Add(ISIL.OpCode.Add, 0, further, index, Imm(offset));
+                Add(ISIL.OpCode.Move, 1, into, new ISIL.MemoryOperand(source.Base, further, source.Addend, 1) { Width = 1 });
+            }
+            else
+                Add(ISIL.OpCode.Move, 1, into, Displace(source, offset, 1));
+        }
+
+        if (step.Instead is { } instead)
+            Add(instead.OpCode, 0, instead.Operands.ToList());
+        else
+            ConvertInstructionStatement(instruction, instructions, addresses, context, zeroedRegisters);
+
+        if (step.LaneStores.Count > 0)
+        {
+            // the store just lifted writes the lowest lane, four bytes of what the instruction writes
+            var store = instructions[^1];
+            var destination = store.Operands[0];
+            store.SetOperand(0, Displace(destination, 0, 4));
+            store.AccessWidth = 4;
+
+            foreach (var (offset, value) in step.LaneStores)
+                Add(ISIL.OpCode.Move, 4, Displace(destination, offset, 4), value);
+        }
+
+        foreach (var (into, from) in step.LaneConverts)
+            Add(ISIL.OpCode.Convert, 0, into, from, context.AppContext.SystemTypes.SystemSingleType);
+    }
+
+    // the same location so many bytes further on, accessed that wide
+    private static ISIL.IOperand Displace(ISIL.IOperand location, int offset, int width) => location switch
+    {
+        ISIL.StackOffset slot => new ISIL.StackOffset(slot.Offset + offset),
+        ISIL.MemoryOperand memory => new ISIL.MemoryOperand(memory.Base, memory.Index, memory.Addend + offset, memory.Scale) { Width = width },
+        _ => location
+    };
+
+    private static int AccessWidthOf(Instruction instruction)
+    {
+        for (var i = 0; i < instruction.OpCount; i++)
+        {
+            if (instruction.GetOpKind(i) == OpKind.Memory)
+                return instruction.MemorySize.GetSize();
+        }
+
+        return 0;
+    }
+
     private ISIL.IOperand ConvertScalarFloatOperand(Instruction instruction, int operand, bool single, MethodAnalysisContext? context)
     {
         if (context == null || instruction.GetOpKind(operand) != OpKind.Memory)
@@ -1211,6 +1288,17 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             return isLeaAddress ? new ISIL.AddressOf(slot) : slot;
         }
 
+        var memory = ConvertMemoryOperand(instruction);
+
+        // lea only computes the address, so there is no access to have a width
+        if (!isLeaAddress)
+            memory.Width = instruction.MemorySize.GetSize();
+
+        return memory;
+    }
+
+    private static ISIL.MemoryOperand ConvertMemoryOperand(Instruction instruction)
+    {
         //Memory
         //Most complex to least complex
 

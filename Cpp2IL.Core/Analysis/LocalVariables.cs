@@ -254,6 +254,7 @@ public static class LocalVariables
         SeedMethodInfoTypes(method);
         SeedComparisonResults(method);
         SeedFloatLiterals(method);
+        SeedProducedTypes(method);
 
         // Everywhere there's a CallVoid after a Newobj, we can resolve the constructor call.
         MetadataResolver.ResolveConstructorCalls(method);
@@ -504,7 +505,7 @@ public static class LocalVariables
                     changed |= PropagatePhi(instruction);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
-                    changed |= PropagateArithmetic(instruction, method);
+                    changed |= PropagateArithmetic(instruction, method) || PropagateIntegerArithmetic(instruction, method);
                     break;
                 case OpCode.Divide or OpCode.Modulo:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
@@ -536,6 +537,21 @@ public static class LocalVariables
         }
     }
 
+    // Some instructions say what they produce: a conversion to floating point, and a struct packed from its parts.
+    private static void SeedProducedTypes(MethodAnalysisContext method)
+    {
+        var systemTypes = method.AppContext.SystemTypes;
+
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction is { OpCode: OpCode.Convert, Operands: [LocalVariable converted, _, TypeAnalysisContext target] }
+                && (target == systemTypes.SystemSingleType || target == systemTypes.SystemDoubleType))
+                converted.Type ??= target;
+            else if (instruction is { OpCode: OpCode.Pack, Operands: [LocalVariable packed, TypeAnalysisContext type, ..] })
+                packed.Type ??= type;
+        }
+    }
+
     // Arithmetic on a float operand is float arithmetic, so the result is that float type.
     private static bool PropagateArithmetic(Instruction instruction, MethodAnalysisContext method)
     {
@@ -546,6 +562,25 @@ public static class LocalVariables
             return false;
 
         return SetTypeIfUnknown(destination, floatType);
+    }
+
+    // Integers combined with integers or literals give an integer. Unlike for the bitwise operators below, one integer
+    // operand is not enough here: the other one could be the pointer it is an offset into.
+    private static bool PropagateIntegerArithmetic(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction.Operands is not [LocalVariable { Type: null } destination, var left, var right])
+            return false;
+
+        var leftType = IntegerResultType(left, method);
+        var rightType = IntegerResultType(right, method);
+
+        if ((leftType == null && left is not Immediate) || (rightType == null && right is not Immediate))
+            return false;
+
+        var int64 = method.AppContext.SystemTypes.SystemInt64Type;
+        var type = leftType == int64 || rightType == int64 ? int64 : leftType ?? rightType;
+
+        return type != null && SetTypeIfUnknown(destination, type);
     }
 
     // An integer operand makes the result an integer. Excludes bool operands so flag logic stays boolean.
@@ -606,6 +641,16 @@ public static class LocalVariables
         // Move field, local: a field store types the stored value with the field's type.
         if (destination is FieldReference storeField && source is LocalVariable storeSource)
             return SetTypeIfUnknown(storeSource, storeField.Field.FieldType);
+
+        // [obj + offset] naming a member nested in a struct field stays a memory operand until IL generation, but
+        // the value moved out of or into it still has the member's type
+        if (destination is LocalVariable nestedLoad && source is MemoryOperand nestedSource
+            && IlGenerator.NestedMemberType(nestedSource) is { } loadedType)
+            return SetTypeIfUnknown(nestedLoad, loadedType);
+
+        if (source is LocalVariable nestedStore && destination is MemoryOperand nestedDestination
+            && IlGenerator.NestedMemberType(nestedDestination) is { } storedType)
+            return SetTypeIfUnknown(nestedStore, storedType);
 
         // An element of T[] is a T, whether we loaded it (reference arrays) or only computed its address
         if (destination is LocalVariable { Type: null } elementDest

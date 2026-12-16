@@ -177,10 +177,15 @@ public static class MetadataResolver
                     for (var candidateOwner = genericOwner?.GenericType ?? owner; candidateOwner != null && field == null; candidateOwner = candidateOwner.BaseType)
                         field = candidateOwner.Fields.FirstOrDefault(f => f.IsStatic == (staticOwner != null)
                             && (f.Attributes & FieldAttributes.Literal) == 0 // consts have no storage but their metadata offset is 0, which would match
-                            && f.BackingData?.FieldOffset == memory.Addend);
+                            && f.Offset == memory.Addend);
                 }
 
                 if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
+                    continue;
+
+                // narrower than the struct that starts here, so it is a member of that struct that is meant -
+                // the generator walks down to it from the offset
+                if (staticOwner == null && genericOwner == null && TypeSizes.IsFirstMemberAccess(field.FieldType, memory.Width))
                     continue;
 
                 // make sure we have a full GIT for field access. open type is bad.

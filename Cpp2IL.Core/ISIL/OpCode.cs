@@ -136,5 +136,13 @@ public enum OpCode
     /// 8-byte value, and only the type op 1 turns out to have says what they are. Lowered to field stores by
     /// StackAggregateRecovery once types are known.
     /// </summary>
-    Pack
+    Pack,
+
+    /// <summary>
+    /// Moves into op 1 the part of op 2 that starts op 3 bytes in and is op 4 bytes wide: the other way round from
+    /// <see cref="Pack"/>, for a value the compiler spilled whole and then read back in pieces. Op 5 is the stack
+    /// slot the part was read from. Where op 2 is a struct with a member right there this becomes a read of that
+    /// member once types are known, otherwise a read of the slot.
+    /// </summary>
+    Part
 }

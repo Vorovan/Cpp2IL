@@ -118,6 +118,7 @@ public class Instruction : IOperand
             case OpCode.CheckLessOrEqual:
             case OpCode.Convert:
             case OpCode.Pack:
+            case OpCode.Part:
             case OpCode.Newobj:
             case OpCode.Box:
                 if (newDestination != null)
@@ -170,6 +171,9 @@ public class Instruction : IOperand
                 => [_operands[2], _operands[1]],
 
             OpCode.Pack => _operands.Skip(1).ToList(),
+
+            // the offset and the width are numbers describing the part, not values it reads
+            OpCode.Part => [_operands[1], _operands[4]],
 
             OpCode.Call => _operands.Skip(2).ToList(),
 

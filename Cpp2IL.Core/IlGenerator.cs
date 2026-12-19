@@ -777,6 +777,10 @@ public static class IlGenerator
             case LocalVariable local:
                 // A local that only ever shows up in typed positions is a reference/struct, not a number
                 retyper?.Apply(local, expectedType);
+
+                if (expectedType is { } wanted && TryLoadFirstMember(local, wanted, method, locals))
+                    break;
+
                 LoadLocal(local, method, locals);
                 retyper?.EmitLoadBridge(local, expectedType, module, instructions);
                 break;
@@ -1415,6 +1419,32 @@ public static class IlGenerator
 
         retyper?.Apply(owner, ownerType);
         LoadLocal(owner, method, locals);
+    }
+
+    /// <summary>
+    /// A struct where a number is wanted: the compiler moved the part of the register that is the struct's first member,
+    /// as it does with the half of a returned Vector2 it stores into a field, so that member is what is meant.
+    /// </summary>
+    private static bool TryLoadFirstMember(LocalVariable local, TypeAnalysisContext wanted, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        // the fields of a generic struct are those of its definition, which names no type to read them from
+        if (local.IsThis || local.Type is not { IsValueType: true, IsEnumType: false, IsGenericInstance: false } held
+            || held.GenericParameters.Count > 0 || TypeSizes.ScalarSize(held) != 0 || !wanted.IsValueType)
+            return false;
+
+        var size = TypeSizes.ScalarSize(wanted);
+
+        if (size == 0 || ResolveFieldPath(held, 0, size) is not { Count: > 0 } path || TypeSizes.ScalarSize(path[^1].FieldType) != size)
+            return false;
+
+        // ldfld takes the struct itself as well as its address
+        LoadLocal(local, method, locals);
+
+        foreach (var field in path)
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldfld, field.ToFieldDescriptor());
+
+        return true;
     }
 
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)

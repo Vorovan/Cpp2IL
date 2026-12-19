@@ -41,6 +41,13 @@ public static class StackAggregateRecovery
                         instruction.SetOperands(destination, low, high);
                     }
                 }
+                else if (instruction is { OpCode: OpCode.Move, AccessWidth: > 0 and < 8, Operands: [Register part, Register slice] }
+                         && !StackAnalyzer.TryGetSlotOffset(part, out _) && StackAnalyzer.TryGetSlotOffset(slice, out var sliceSlot)
+                         && TryFindSpilledPart(block, i, sliceSlot, instruction.AccessWidth, out var spilled, out var delta))
+                {
+                    instruction.OpCode = OpCode.Part;
+                    instruction.SetOperands(part, spilled, new Immediate(delta), new Immediate(instruction.AccessWidth), slice);
+                }
                 else if (composeArguments && instruction.IsCall)
                     i += ComposeArguments(method, block, i, ref composed);
             }
@@ -185,6 +192,54 @@ public static class StackAggregateRecovery
         return false;
     }
 
+    /// <summary>
+    /// A part of a value the method spilled to the stack whole and reads back in pieces: the Vector2 a call returns in
+    /// rax is stored to a slot, and its upper half is then loaded from the slot four bytes on. Every slot is a variable
+    /// of its own to the rest of the analysis, so that load would see whatever the slot four bytes on held before.
+    /// </summary>
+    /// <param name="spilled">The register that was stored, which nothing has written to since</param>
+    /// <param name="delta">How many bytes into the stored value the part begins</param>
+    private static bool TryFindSpilledPart(Block block, int index, int offset, int size, out Register spilled, out int delta)
+    {
+        var rewritten = new HashSet<string>();
+
+        foreach (var (_, _, instruction) in Preceding(block, index))
+        {
+            if (LeavesTheMethod(instruction))
+                break;
+
+            if (instruction.Destination is not Register destination)
+                continue;
+
+            if (!StackAnalyzer.TryGetSlotOffset(destination, out var start))
+            {
+                rewritten.Add(destination.Name);
+                continue;
+            }
+
+            var width = instruction.AccessWidth > 0 ? instruction.AccessWidth : 8;
+
+            if (start + width <= offset || start >= offset + size)
+                continue;
+
+            // a store that begins where the part does is the slot itself, which the analysis already follows
+            if (start < offset && start + width >= offset + size && width <= 8
+                && instruction is { OpCode: OpCode.Move, Operands: [_, Register { Name: not null } source] }
+                && !StackAnalyzer.TryGetSlotOffset(source, out _) && !source.Name.StartsWith("xmm") && !rewritten.Contains(source.Name))
+            {
+                spilled = source;
+                delta = offset - start;
+                return true;
+            }
+
+            break;
+        }
+
+        spilled = default!;
+        delta = 0;
+        return false;
+    }
+
     // The value of an operand just ahead of the instruction at the index, when it is a number the method put there
     private static long? ConstantOf(Block block, int index, IOperand operand)
     {
@@ -250,6 +305,32 @@ public static class StackAggregateRecovery
     }
 
     /// <summary>
+    /// A <see cref="OpCode.Part"/> of a struct is a read of the member that lies there. False while the type of the
+    /// whole is not known, or when it has no such member; <see cref="Lower"/> deals with what is left.
+    /// </summary>
+    public static bool TryResolvePart(Instruction instruction)
+    {
+        if (instruction.Operands is not [var part, LocalVariable { Type: { IsValueType: true } type } whole, Immediate offset, Immediate width, _]
+            || MemberAt(type, offset.Value, width.Value) is not { } member)
+            return false;
+
+        instruction.OpCode = OpCode.Move;
+        instruction.SetOperands(part, new FieldReference(member, whole, (int)offset.Value));
+        return true;
+    }
+
+    // The field that is exactly the given bytes of a struct
+    private static FieldAnalysisContext? MemberAt(TypeAnalysisContext type, long offset, long width)
+    {
+        // the layout of a generic struct is not in its metadata
+        if (type.IsEnumType || type.IsGenericInstance || type.GenericParameters.Count > 0)
+            return null;
+
+        return type.Fields.FirstOrDefault(field => !field.IsStatic && (field.Attributes & FieldAttributes.Literal) == 0
+                                                    && field.Offset == offset && TypeSizes.ScalarSize(field.FieldType) == width);
+    }
+
+    /// <summary>
     /// Turns each <see cref="OpCode.Pack"/> into stores to the fields of the value it builds. Where the value is not
     /// a struct the parts fit, only the low part is moved, as the load by itself would have done.
     /// </summary>
@@ -260,6 +341,14 @@ public static class StackAggregateRecovery
             for (var i = 0; i < block.Instructions.Count; i++)
             {
                 var instruction = block.Instructions[i];
+
+                // the whole is not a struct with a member there, so all there is to go by is the slot it was read from
+                if (instruction is { OpCode: OpCode.Part, Operands: [var sliced, _, _, _, var slot] })
+                {
+                    instruction.OpCode = OpCode.Move;
+                    instruction.SetOperands(sliced, slot);
+                    continue;
+                }
 
                 if (instruction.OpCode != OpCode.Pack)
                     continue;

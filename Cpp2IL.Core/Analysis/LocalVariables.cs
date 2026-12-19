@@ -504,6 +504,9 @@ public static class LocalVariables
                 case OpCode.Phi:
                     changed |= PropagatePhi(instruction);
                     break;
+                case OpCode.Part:
+                    changed |= StackAggregateRecovery.TryResolvePart(instruction);
+                    break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerArithmetic(instruction, method);
                     break;

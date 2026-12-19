@@ -458,6 +458,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Types are settled by now, so the values packed together can be written out field by field
         StackAggregateRecovery.Lower(this);
 
+        // Likewise for structs copied several members at a time, which resolved as no more than the first of them
+        WideCopyRecovery.Run(this);
+
         // Fix float literals
         FloatLiteralRecovery.Run(this);
 

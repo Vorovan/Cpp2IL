@@ -85,17 +85,36 @@ public static class StackAggregateRecovery
 
             var (addressTake, slot) = taken;
             var parts = new List<IOperand>();
+            var laneLoads = new List<(Instruction Load, List<Instruction> Lanes)>();
 
-            foreach (var (_, offset, size) in fields)
+            for (var f = 0; f < fields.Count;)
             {
-                if (!TryFindSlotWrite(block, index + inserted, slot + (int)offset, (int)size, out var part))
-                    break;
+                var (_, offset, size) = fields[f];
 
-                parts.Add(part);
+                if (TryFindSlotWrite(block, index + inserted, slot + (int)offset, (int)size, out var part))
+                {
+                    parts.Add(part);
+                    f++;
+                }
+                else if (TryFindWideCopy(block, index + inserted, slot, fields, f, $"lane_{composed}_{f}", out var load, out var lanes))
+                {
+                    parts.AddRange(lanes.Select(lane => lane.Operands[0]));
+                    laneLoads.Add((load, lanes));
+                    f += lanes.Count;
+                }
+                else
+                    break;
             }
 
             if (parts.Count != fields.Count)
                 continue;
+
+            // each lane is read where the whole was, so that it is what the memory held then
+            foreach (var (load, lanes) in laneLoads)
+            {
+                block.Instructions.InsertRange(block.Instructions.IndexOf(load) + 1, lanes);
+                inserted += lanes.Count;
+            }
 
             var value = new Register(null, $"aggregate_{composed++}");
             block.Instructions.Insert(index + inserted, new Instruction(call.Index, OpCode.Pack, [value, type, .. parts]));
@@ -108,6 +127,90 @@ public static class StackAggregateRecovery
         }
 
         return inserted;
+    }
+
+    /// <summary>
+    /// A run of four-byte members the compiler put in the slots with one wide move: two floats of a Vector3 together,
+    /// or all four of a Quaternion, from a load of the same width. The slot is of no use as the parts then, since it
+    /// holds the whole, so each member is read again from where the whole came from, right after the load that did it.
+    /// </summary>
+    /// <param name="lanes">The loads of the members, to go after <paramref name="load"/>, each of a register of its own</param>
+    private static bool TryFindWideCopy(Block block, int index, int slot, List<(FieldAnalysisContext Field, long Offset, long Size)> fields, int first,
+        string name, out Instruction load, out List<Instruction> lanes)
+    {
+        foreach (var width in new[] { 16, 8 })
+        {
+            var run = width / 4;
+
+            if (first + run > fields.Count
+                || Enumerable.Range(0, run).Any(lane => fields[first + lane].Size != 4 || fields[first + lane].Offset != fields[first].Offset + 4 * lane))
+                continue;
+
+            var start = slot + (int)fields[first].Offset;
+
+            foreach (var (writeBlock, writeIndex, write) in Preceding(block, index))
+            {
+                if (LeavesTheMethod(write))
+                    break;
+
+                if (write.Destination is not Register destination || !StackAnalyzer.TryGetSlotOffset(destination, out var writeStart))
+                    continue;
+
+                var writeWidth = write.AccessWidth > 0 ? write.AccessWidth : 8;
+
+                if (writeStart + writeWidth <= start || writeStart >= start + width)
+                    continue;
+
+                // the latest write to the bytes has to be the one that put all of them there, and in this block
+                if (writeStart == start && writeWidth == width && ReferenceEquals(writeBlock, block)
+                    && write is { OpCode: OpCode.Move, Operands: [_, Register { Name: not null } stored] }
+                    && !StackAnalyzer.TryGetSlotOffset(stored, out _)
+                    && FindWideLoad(block, writeIndex, stored, width) is { } found)
+                {
+                    var memory = (MemoryOperand)found.Operands[1];
+
+                    load = found;
+                    lanes = Enumerable.Range(0, run)
+                        .Select(lane => new Instruction(found.Index, OpCode.Move, new Register(null, $"{name}_{lane}"),
+                            new MemoryOperand(memory.Base, memory.Index, memory.Addend + 4 * lane, memory.Scale) { Width = 4 })
+                        {
+                            AccessWidth = 4
+                        })
+                        .ToList();
+
+                    return true;
+                }
+
+                break;
+            }
+        }
+
+        load = default!;
+        lanes = [];
+        return false;
+    }
+
+    // What last put a value in the register before the instruction at the index, if that is a plain load of this many bytes
+    private static Instruction? FindWideLoad(Block block, int index, Register register, int width)
+    {
+        for (var i = index - 1; i >= 0; i--)
+        {
+            var instruction = block.Instructions[i];
+
+            if (instruction.Destination is Register destination && destination.Name == register.Name)
+            {
+                // a load whose own address is the register it fills could not be repeated
+                return instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { IsConstant: false } memory] }
+                       && instruction.AccessWidth == width && memory.Width == width && !Mentions(memory, register.Name!)
+                    ? instruction
+                    : null;
+            }
+
+            if (LeavesTheMethod(instruction))
+                return null;
+        }
+
+        return null;
     }
 
     // The lea that put a slot's address into an argument register, provided nothing else reads the register before the call

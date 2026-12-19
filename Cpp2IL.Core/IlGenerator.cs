@@ -1175,7 +1175,7 @@ public static class IlGenerator
     }
 
     // width is how many bytes the access reads or writes, 0 when that is not known
-    private static List<FieldAnalysisContext>? ResolveFieldPath(TypeAnalysisContext? baseType, long addend, long width, int depth = 0)
+    internal static List<FieldAnalysisContext>? ResolveFieldPath(TypeAnalysisContext? baseType, long addend, long width, int depth = 0)
     {
         if (baseType is null || addend < 0 || depth > 4)
             return null;
@@ -1363,9 +1363,9 @@ public static class IlGenerator
 
             var targetField = path[^1];
 
-            // stfld wants the instance under the value
+            // stfld wants the instance under the value, and the address of a struct for it, not a copy
             loadValue ??= ParkStackTop(targetField.FieldType, method);
-            LoadFieldOwner(owner, path[0].DeclaringType, method, locals, retyper, false);
+            LoadFieldOwner(owner, path[0].DeclaringType, method, locals, retyper, true);
 
             // intermediate members have to stay addresses, so the nested path is ldflda-terminated
             for (var i = 0; i < path.Count - 1; i++)

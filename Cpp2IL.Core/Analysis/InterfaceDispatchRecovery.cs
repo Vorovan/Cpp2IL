@@ -35,6 +35,8 @@ public static class InterfaceDispatchRecovery
 
         var changed = false;
 
+        var vtableOffset = method.AppContext.ClassLayout.VTable;
+
         foreach (var block in cfg.Blocks.ToList())
         {
             foreach (var instruction in block.Instructions.ToList())
@@ -42,7 +44,7 @@ public static class InterfaceDispatchRecovery
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (MatchDispatch(method, instruction, definitions, homeBlock) is not { } match)
+                if (MatchDispatch(method, instruction, definitions, homeBlock, vtableOffset) is not { } match)
                     continue;
 
                 RewriteDispatch(method, instruction, block, match, definitions);
@@ -55,7 +57,6 @@ public static class InterfaceDispatchRecovery
             DeadCodeEliminator.Run(method);
     }
 
-    private const long VTableOffset = 0x138;
     private const int InvokeDataShift = 4; // sizeof(VirtualInvokeData) == 16
 
     private record struct Match(
@@ -65,7 +66,7 @@ public static class InterfaceDispatchRecovery
         Instruction SlowCall,
         LocalVariable KlassLocal);
 
-    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock, long vtableOffset)
     {
         // the call target loads VirtualInvokeData::methodPtr, separately or folded in
         var targetLoad = dispatch.Operands[0] switch
@@ -106,8 +107,9 @@ public static class InterfaceDispatchRecovery
 
         var slot = (int)slotImmediate.Value;
 
-        // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0)
-        if (MatchVTableEntryChain(definitions, vtableEntry, slot) is not { } klassLocal)
+        // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0),
+        // where the vtable offset is whatever this libil2cpp build uses
+        if (MatchVTableEntryChain(definitions, vtableEntry, slot, vtableOffset) is not { } klassLocal)
             return null;
 
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
@@ -119,7 +121,7 @@ public static class InterfaceDispatchRecovery
         return new Match(resolved, phi, merge, slowCall, klassLocal);
     }
 
-    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot)
+    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot, long vtableOffset)
     {
         if (vtableEntry is not { OpCode: OpCode.Add, Operands: [_, LocalVariable addLeft, LocalVariable addRight] })
             return null;
@@ -131,7 +133,8 @@ public static class InterfaceDispatchRecovery
         if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] })
             return null;
 
-        if (ChaseCopies(definitions, sum) is not { OpCode: OpCode.Add, Operands: [_, LocalVariable shifted, Immediate { Value: VTableOffset }] })
+        if (ChaseCopies(definitions, sum) is not { OpCode: OpCode.Add, Operands: [_, LocalVariable shifted, Immediate vtableImmediate] }
+            || vtableImmediate.Value != vtableOffset)
             return null;
 
         if (ChaseCopies(definitions, shifted) is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate { Value: InvokeDataShift }] })

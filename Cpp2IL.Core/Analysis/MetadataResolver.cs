@@ -577,24 +577,14 @@ public static class MetadataResolver
         return changed;
     }
 
-    // Offset of Il2CppClass::vtable, VirtualInvokeData entries of {methodPtr, MethodInfo*}.
-    // TODO this is almost certainly not correct on every version
-    private const long VTableOffset64 = 0x138;
-    private const long VTableOffset32 = 0xC0;
-
-    // The hardcoded offset is a guess per il2cpp version, and this build is 8 bytes off: of 19344
-    // [klass + addend] indirect calls in BLOCKADE Classic, 19342 sit 8 mod 16 away from 0x138, which is
-    // 0 mod 16 away from 0x140 - VirtualInvokeData pairs starting there. Both are tried, the hardcoded
-    // one first, so a build that matches the original offset behaves exactly as before.
-    private static long[] VTableOffsets(bool is32Bit) =>
-        is32Bit ? [VTableOffset32, VTableOffset32 + 8] : [VTableOffset64, VTableOffset64 + 8];
-
     // Resolves virtual dispatch through <c>[klass + vtableOffset + slot * sizeof(VirtualInvokeData)]</c>
     // as long as the klass local's represented type is known.
     public static bool ResolveVirtualCalls(MethodAnalysisContext method)
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-        var vtableOffsets = VTableOffsets(method.AppContext.Binary.is32Bit);
+
+        // VirtualInvokeData entries of {methodPtr, MethodInfo*}, from wherever this libil2cpp build puts the vtable
+        var vtableOffset = method.AppContext.ClassLayout.VTable;
         var invokeDataSize = 2L * pointerSize;
         var changed = false;
 
@@ -616,21 +606,11 @@ public static class MetadataResolver
                 || target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
                 continue;
 
-            MethodAnalysisContext? resolved = null;
+            var offset = target.Addend - vtableOffset;
+            if (offset < 0 || offset % invokeDataSize != 0)
+                continue;
 
-            foreach (var vtableOffset in vtableOffsets)
-            {
-                var offset = target.Addend - vtableOffset;
-                if (offset < 0 || offset % invokeDataSize != 0)
-                    continue;
-
-                resolved = ResolveVTableSlot(method.AppContext, receiverType, (int)(offset / invokeDataSize));
-
-                if (resolved != null)
-                    break;
-            }
-
-            if (resolved is null)
+            if (ResolveVTableSlot(method.AppContext, receiverType, (int)(offset / invokeDataSize)) is not { } resolved)
                 continue;
 
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;

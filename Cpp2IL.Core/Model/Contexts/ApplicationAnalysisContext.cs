@@ -42,6 +42,13 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
     /// </summary>
     public UnityVersion UnityVersion => Metadata.UnityVersion;
 
+    private Il2CppClassLayout? _classLayout;
+
+    /// <summary>
+    /// Where the <c>Il2CppClass</c> members that generated code reads sit, for the libil2cpp build this application was compiled with.
+    /// </summary>
+    public Il2CppClassLayout ClassLayout => _classLayout ??= Il2CppClassLayout.For(this);
+
     /// <summary>
     /// The LibCpp2IlContext instance which this ApplicationAnalysisContext belongs to, containing the binary and metadata files that this application was loaded from.
     /// </summary>

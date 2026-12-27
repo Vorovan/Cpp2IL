@@ -11,9 +11,6 @@ public static class LocalVariables
 {
     public static int MaxTypePropagationLoopCount = 5000;
 
-    private const long StaticFieldsOffset64 = 0xB8;
-    private const long StaticFieldsOffset32 = 0x5C;
-
     public static void CreateAll(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
@@ -403,19 +400,20 @@ public static class LocalVariables
         return true;
     }
 
-    // Offsets Cpp2IL already knows are metadata reads rather than the static block, so an access through
-    // one of them is never mistaken for a static field load.
+    // Offsets Cpp2IL has always known are metadata reads rather than the static block, so an access through
+    // one of them is never mistaken for a static field load. The class layout adds the ones for this build.
     private static readonly HashSet<long> KnownMetadataOffsets =
     [
         0x40, 0x50, 0x5C, 0xB0, 0xB8, 0xC0, 0xE0, 0x12A, 0x132, 0x133, 0x138
     ];
 
     // A static field access reads the class's static block first ([class + staticFieldsOffset]) and then
-    // the field through it. That offset differs between il2cpp builds - in this corpus 0xB8 occurs 6 times
-    // while 0x98 occurs 37973 - so instead of trusting a hardcoded value, the block pointer is typed only
-    // when the method actually uses it at an offset that is a static field of that same class.
+    // the field through it. PropagateStaticFieldStorage knows where that offset is for the Unity version, so this
+    // is the safety net for a version whose layout is not known (or a runtime that has been modified): the block
+    // pointer is typed only when the method actually uses it at an offset that is a static field of that same class.
     private static bool PropagateStaticFieldAccessEvidence(MethodAnalysisContext method)
     {
+        var layoutOffsets = method.AppContext.ClassLayout.MetadataOffsets.ToHashSet();
         var usedThrough = new Dictionary<LocalVariable, HashSet<long>>();
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
@@ -440,7 +438,7 @@ public static class LocalVariables
                             Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } owner } } }] })
                 continue;
 
-            if (KnownMetadataOffsets.Contains(loadAddend)
+            if (KnownMetadataOffsets.Contains(loadAddend) || layoutOffsets.Contains(loadAddend)
                 || !usedThrough.TryGetValue(destination, out var usedOffsets))
                 continue;
 
@@ -465,7 +463,7 @@ public static class LocalVariables
 
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method)
     {
-        var staticFieldsOffset = method.AppContext.Binary.is32Bit ? StaticFieldsOffset32 : StaticFieldsOffset64;
+        var staticFieldsOffset = method.AppContext.ClassLayout.StaticFields;
         var changed = false;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)

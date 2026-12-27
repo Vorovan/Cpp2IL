@@ -1125,6 +1125,10 @@ public static class IlGenerator
         if (memory.Index != null || memory.Scale != 0)
             return null;
 
+        // a member of a struct that a static field holds is nested in just the same way
+        if (memory.Base is LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storage })
+            return ResolveStaticFieldPath(storage.OwnerType, memory.Addend, memory.Width) is { Count: > 1 } staticPath ? staticPath[^1].FieldType : null;
+
         var (owner, inElement) = memory.Base switch
         {
             LocalVariable local => (local.Type, false),
@@ -1274,6 +1278,38 @@ public static class IlGenerator
     }
 
     /// <summary>
+    /// The static field a position in the static storage of a type is in, as a path: the field itself and then, where
+    /// the position is inside a struct it holds, the members down to the one that is there. The offsets of static
+    /// fields are those of the block the class points to, not of an object, so instance fields have no part in it.
+    /// </summary>
+    internal static List<FieldAnalysisContext>? ResolveStaticFieldPath(TypeAnalysisContext? owner, long addend, long width)
+    {
+        if (owner is null || addend < 0 || owner.IsGenericInstance || owner.GenericParameters.Count > 0)
+            return null;
+
+        foreach (var field in owner.Fields)
+        {
+            // constants have no storage, but their offset in the metadata is 0, which would match
+            if (!field.IsStatic || (field.Attributes & FieldAttributes.Literal) != 0 || field.Offset < 0)
+                continue;
+
+            if (field.Offset == addend)
+            {
+                if (TypeSizes.IsFirstMemberAccess(field.FieldType, width) && ResolveFieldPath(field.FieldType, 0, width, 1) is { } firstMember)
+                    return [field, .. firstMember];
+
+                return [field];
+            }
+
+            if (field.Offset < addend && field.FieldType is { IsValueType: true, IsEnumType: false } nestedType
+                && ResolveFieldPath(nestedType, addend - field.Offset, width, 1) is { } innerPath)
+                return [field, .. innerPath];
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Instance field offsets of a type. Plain types carry them in metadata, base chain included. Generic
     /// types - instantiated or open - carry zeros, so their layout is computed from the field types.
     /// </summary>
@@ -1349,6 +1385,29 @@ public static class IlGenerator
         if (memory.Base is not LocalVariable owner)
             return false;
 
+        // a member of a struct in a static field: the field is read whole and the member taken out of it
+        if (owner.Type is StaticFieldStorageTypeAnalysisContext storage)
+        {
+            try
+            {
+                if (ResolveStaticFieldPath(storage.OwnerType, memory.Addend, memory.Width) is not { Count: > 0 } staticPath)
+                    return false;
+
+                var descriptors = staticPath.Select(field => field.ToFieldDescriptor()).ToList();
+
+                instructions.Add(CilOpCodes.Ldsfld, descriptors[0]);
+
+                foreach (var descriptor in descriptors.Skip(1))
+                    instructions.Add(CilOpCodes.Ldfld, descriptor);
+
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         try
         {
             List<FieldAnalysisContext>? path;
@@ -1409,6 +1468,39 @@ public static class IlGenerator
 
         if (memory.Base is not LocalVariable owner)
             return false;
+
+        // a member of a struct in a static field is stored through the address of that field
+        if (owner.Type is StaticFieldStorageTypeAnalysisContext storage)
+        {
+            try
+            {
+                if (ResolveStaticFieldPath(storage.OwnerType, memory.Addend, memory.Width) is not { Count: > 0 } staticPath)
+                    return false;
+
+                var descriptors = staticPath.Select(field => field.ToFieldDescriptor()).ToList();
+
+                if (staticPath.Count == 1)
+                {
+                    loadValue?.Invoke();
+                    instructions.Add(CilOpCodes.Stsfld, descriptors[0]);
+                    return true;
+                }
+
+                loadValue ??= ParkStackTop(staticPath[^1].FieldType, method);
+                instructions.Add(CilOpCodes.Ldsflda, descriptors[0]);
+
+                for (var i = 1; i < staticPath.Count - 1; i++)
+                    instructions.Add(CilOpCodes.Ldflda, descriptors[i]);
+
+                loadValue();
+                instructions.Add(CilOpCodes.Stfld, descriptors[^1]);
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
 
         try
         {

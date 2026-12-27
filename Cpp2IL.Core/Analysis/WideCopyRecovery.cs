@@ -88,7 +88,7 @@ internal static class WideCopyRecovery
 
         switch (operand)
         {
-            case FieldReference { Field.IsStatic: false, Local: { } local } field when field.Width == width && field.Field.Offset == field.Offset:
+            case FieldReference { Local: { } local } field when field.Width == width && field.Field.Offset == field.Offset:
                 owner = local;
                 offset = field.Offset;
                 break;
@@ -103,16 +103,21 @@ internal static class WideCopyRecovery
         }
 
         // layouts of generic types are worked out separately and a pointer to one is not the one that is meant
-        return owner.Type is { IsGenericInstance: false } type
-            && type is not (WrappedTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext or GenericParameterTypeAnalysisContext)
-            && type.GenericParameters.Count == 0;
+        return owner.Type switch
+        {
+            // the static fields of a type, which are laid out one after the other in the block its class points to
+            StaticFieldStorageTypeAnalysisContext storage => storage.OwnerType is { IsGenericInstance: false, GenericParameters.Count: 0 },
+            { IsGenericInstance: false } type => type is not (WrappedTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+                                                 && type.GenericParameters.Count == 0,
+            _ => false
+        };
     }
 
     // The operand as one value of a struct that is exactly as wide as the access, if it can be
     private static (IOperand Operand, TypeAnalysisContext Type)? AsWhole(IOperand operand, LocalVariable owner, long offset, int width)
     {
         // a field that is as wide as the access is what it copies, whatever it holds
-        if (operand is FieldReference { Field.IsStatic: false } named)
+        if (operand is FieldReference named)
             return SizeOf(named.Field.FieldType) == width ? (operand, named.Field.FieldType) : OwnerAsWhole(owner, offset, width);
 
         if (IlGenerator.ResolveFieldPath(owner.Type, offset, width) is { Count: 1 } path && path[0].FieldType.IsValueType && !IsGeneric(path[0].FieldType)
@@ -154,8 +159,12 @@ internal static class WideCopyRecovery
     {
         foreach (var size in (ReadOnlySpan<int>)[4, 8, 2, 1])
         {
+            var path = type is StaticFieldStorageTypeAnalysisContext storage
+                ? IlGenerator.ResolveStaticFieldPath(storage.OwnerType, offset, size)
+                : IlGenerator.ResolveFieldPath(type, offset, size);
+
             // a member of a generic struct is of a type its definition does not name, so it cannot be told which it is
-            if (IlGenerator.ResolveFieldPath(type, offset, size) is { Count: > 0 } path && TypeSizes.ScalarSize(path[^1].FieldType) == size
+            if (path is { Count: > 0 } && TypeSizes.ScalarSize(path[^1].FieldType) == size
                 && !path.Exists(field => IsGeneric(field.FieldType) || IsGeneric(field.DeclaringType)))
                 return new Member(position, size, path);
         }

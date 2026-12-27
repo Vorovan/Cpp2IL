@@ -83,7 +83,7 @@ public static class DeadCodeEliminator
                     yield return local;
                     break;
                 case MemoryOperand memory:
-                    if (memory.Base is LocalVariable baseLocal)
+                    if (memory.Base is LocalVariable baseLocal && !IsStaticFieldMember(memory))
                         yield return baseLocal;
                     // an element access as the base reads the array behind it, so that load is not dead either
                     if (memory.Base is ArrayAccess baseElement)
@@ -115,6 +115,12 @@ public static class DeadCodeEliminator
             }
         }
     }
+
+    // A member of a struct that a static field holds is reached through the field, the way a whole static field is, so
+    // the pointer to the static storage it is an offset from is not read for it
+    private static bool IsStaticFieldMember(MemoryOperand memory) =>
+        memory is { Index: null, Scale: 0, Base: LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storage } }
+        && IlGenerator.ResolveStaticFieldPath(storage.OwnerType, memory.Addend, memory.Width) is { Count: > 0 };
 
     private static IEnumerable<LocalVariable> ArrayAccessLocals(ArrayAccess access)
     {

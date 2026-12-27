@@ -185,7 +185,7 @@ public static class MetadataResolver
 
                 // narrower than the struct that starts here, so it is a member of that struct that is meant -
                 // the generator walks down to it from the offset
-                if (staticOwner == null && genericOwner == null && TypeSizes.IsFirstMemberAccess(field.FieldType, memory.Width))
+                if (genericOwner == null && TypeSizes.IsFirstMemberAccess(field.FieldType, memory.Width))
                     continue;
 
                 // make sure we have a full GIT for field access. open type is bad.

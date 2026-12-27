@@ -110,7 +110,9 @@ public static class X86Utils
 
         var span = rawBinary.Slice((int)rawAddr, (int)(lastPos - rawAddr + 1));
 
-        if (TryFindJumpTableStart(span, ptr, virtStartNextFunc, out var startIndex, out var jumpTableElements))
+        var imageBase = ptr - binary.GetRva(ptr);
+
+        if (TryFindJumpTableStart(span, ptr, virtStartNextFunc, imageBase, binary.is32Bit, out var startIndex, out var jumpTableElements))
         {
             // TODO: Figure out what to do with jumpTableElements, how do we handle returning it from this function?
             // we might need to return the address it was found at in TryFindJumpTableStart function too
@@ -122,32 +124,134 @@ public static class X86Utils
             return new BinarySlice(binary, (int)rawAddr, startIndex);
         }
 
-        return new BinarySlice(binary, (int)rawAddr, span.Length);
+        var region = rawBinary.Slice((int)rawAddr, startOfNextFunc - (int)rawAddr);
+
+        return new BinarySlice(binary, (int)rawAddr, KeepLastInstructionWhole(region, span.Length, ptr, binary.is32Bit));
     }
 
-    private static bool TryFindJumpTableStart(ReadOnlySpan<byte> methodBytes, ulong methodPtr, ulong nextMethodPtr, out int startIndex, out List<ulong> jumpTableElements)
+    /// <summary>
+    /// Functions are padded with <c>int3</c>, which is 0xCC, and 0xCC is also the last byte of <c>eb cc</c>, a jump back by 0x34 bytes that can end a loop.
+    /// Taking the padding off then leaves that instruction one byte short. This gives the length of the function that keeps its last instruction whole.
+    /// </summary>
+    /// <param name="region">The bytes from the start of the function to the start of the next one, padding included.</param>
+    /// <param name="length">The length of the function without the padding.</param>
+    internal static unsafe int KeepLastInstructionWhole(ReadOnlySpan<byte> region, int length, ulong methodPtr, bool is32Bit)
     {
-        bool foundTable = false;
+        // a return is by far the most common end, and it is complete as it is
+        if (length >= region.Length || length <= 0 || region[length - 1] == 0xC3)
+            return length;
+
+        fixed (byte* ptr = region)
+        {
+            var decoder = Decoder.Create(is32Bit ? 32 : 64, new MemoryCodeReader(ptr, region.Length));
+            decoder.IP = methodPtr;
+
+            var limit = methodPtr + (ulong)length;
+
+            while (decoder.IP < limit)
+            {
+                decoder.Decode(out var instruction);
+
+                // not code all the way to the end; whatever is there, it is not an instruction that the padding cut short
+                if (instruction.IsInvalid)
+                    return length;
+            }
+
+            // past the length only when the last instruction goes on into the bytes that were taken off
+            return (int)(decoder.IP - methodPtr);
+        }
+    }
+
+    /// <summary>
+    /// Finds where the jump table that the compiler leaves behind the code of a function begins, if there is one.
+    /// A table is a run of 32-bit offsets from the image base, each of them pointing into the function, and it starts where an instruction would.
+    /// </summary>
+    /// <remarks>
+    /// An offset that points into the function is not always an entry of a table.
+    /// The instruction that reads a table, <c>mov eax, [r12+rax*4+offset]</c>, has the offset of the table in it, and cutting the function there loses
+    /// everything after that instruction, which for a function that has more code behind its <c>switch</c> is most of the function. That offset is in the
+    /// middle of an instruction. An instruction can also start with bytes that read as an offset, <c>je +0x9b</c> is 0x009b840f, and then the code goes on
+    /// after it. What is left at the end of the function after an entry is another entry, or the zeroes of the table of indices that goes with
+    /// the table, or nothing at all.
+    /// </remarks>
+    internal static bool TryFindJumpTableStart(ReadOnlySpan<byte> methodBytes, ulong methodPtr, ulong nextMethodPtr, ulong imageBase, bool is32Bit, out int startIndex, out List<ulong> jumpTableElements)
+    {
         startIndex = 0;
         jumpTableElements = [];
-        for (int i = (int)(methodPtr % 4); i < methodBytes.Length; i += 4)
-        {
-            var result = (ulong)methodBytes.ReadUInt(i);
-            var possibleJumpAddress = result + 0x180000000; // image base
-            if (possibleJumpAddress > methodPtr && possibleJumpAddress < nextMethodPtr)
-            {
-                // Sound the alarms, we've more than likely ran into a jump table  
-                if (!foundTable)
-                {
-                    startIndex = i;
-                    foundTable = true;
-                }
 
-                jumpTableElements.Add(result);
-            }
+        bool PointsIntoFunction(uint entry)
+        {
+            var address = entry + imageBase;
+            return address > methodPtr && address < nextMethodPtr;
         }
 
-        return foundTable;
+        HashSet<int>? instructionStarts = null;
+        var decodedUpTo = 0;
+
+        // entries are 4-byte aligned in the image, so look at the offsets that are
+        for (var i = (int)((4 - methodPtr % 4) % 4); i + 4 <= methodBytes.Length; i += 4)
+        {
+            if (!PointsIntoFunction(methodBytes.ReadUInt(i)))
+                continue;
+
+            // where the code that comes before is made of instructions, a table starts between two of them.
+            // Past what can be decoded there is nothing to compare with.
+            instructionStarts ??= FindInstructionStarts(methodBytes, methodPtr, is32Bit, out decodedUpTo);
+
+            if (i <= decodedUpTo && !instructionStarts.Contains(i))
+                continue;
+
+            var followedByAnEntry = i + 8 <= methodBytes.Length && PointsIntoFunction(methodBytes.ReadUInt(i + 4));
+
+            if (!followedByAnEntry && !IsPadding(methodBytes[(i + 4)..]))
+                continue;
+
+            startIndex = i;
+
+            for (var j = i; j + 4 <= methodBytes.Length && PointsIntoFunction(methodBytes.ReadUInt(j)); j += 4)
+                jumpTableElements.Add(methodBytes.ReadUInt(j));
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsPadding(ReadOnlySpan<byte> bytes)
+    {
+        foreach (var b in bytes)
+            if (b is not (0x00 or 0xCC))
+                return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// The offsets in the bytes at which an instruction starts, up to the first thing that is not an instruction, where decoding stops.
+    /// That offset is one at which an instruction would start, so it is in the set as well.
+    /// </summary>
+    private static unsafe HashSet<int> FindInstructionStarts(ReadOnlySpan<byte> bytes, ulong methodPtr, bool is32Bit, out int decodedUpTo)
+    {
+        var starts = new HashSet<int>();
+
+        fixed (byte* ptr = bytes)
+        {
+            var decoder = Decoder.Create(is32Bit ? 32 : 64, new MemoryCodeReader(ptr, bytes.Length));
+            decoder.IP = methodPtr;
+
+            while (true)
+            {
+                var offset = (int)(decoder.IP - methodPtr);
+                starts.Add(offset);
+                decoder.Decode(out var instruction);
+
+                if (instruction.IsInvalid)
+                {
+                    decodedUpTo = offset;
+                    return starts;
+                }
+            }
+        }
     }
 
     public static InstructionList GetMethodBodyAtVirtAddressNew(ulong addr, bool peek, ApplicationAnalysisContext appContext, int peekLength = DefaultPeekLength) => GetMethodBodyAtVirtAddressNew(addr, peek, appContext, out _, peekLength);

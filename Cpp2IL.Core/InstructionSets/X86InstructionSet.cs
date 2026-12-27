@@ -989,10 +989,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 {
                     var jumpTarget = instruction.NearBranchTarget;
 
-                    var methodEnd = instruction.IP + (ulong)context.RawBytes.Length;
                     var methodStart = context.UnderlyingPointer;
+                    var methodEnd = methodStart + (ulong)context.RawBytes.Length;
 
-                    if (jumpTarget < methodStart || jumpTarget > methodEnd)
+                    if (jumpTarget < methodStart || jumpTarget >= methodEnd)
                     {
                         callNoReturn = true;
                         goto case Mnemonic.Call;

@@ -35,4 +35,11 @@ public static class TestGameLoader
         Cpp2IlApi.InitializeLibCpp2Il(Paths.SimpleV106Game.GameAssembly, Paths.SimpleV106Game.Metadata, new UnityVersion(6000, 5, 0, UnityVersionType.Alpha, 6));
         return Cpp2IlApi.CurrentAppContext!;
     }
+    
+    public static ApplicationAnalysisContext LoadSimple6000_6Game()
+    {
+        EnsureInit();
+        Cpp2IlApi.InitializeLibCpp2Il(Paths.Simple6000_6Game.GameAssembly, Paths.Simple6000_6Game.Metadata, new UnityVersion(6000, 6, 0, UnityVersionType.Beta, 1));
+        return Cpp2IlApi.CurrentAppContext!;
+    }
 }

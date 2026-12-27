@@ -93,6 +93,9 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
     /// <summary>The small native functions whose bodies are put back into their callers, by address; null for the ones that are left as calls.</summary>
     internal readonly ConcurrentDictionary<ulong, InstructionSets.X86HelperInliner.Helper?> InlinableHelpersByAddress = new();
 
+    /// <summary>How many arguments the interface invoker at an address passes on, or -1 where there is no invoker.</summary>
+    internal readonly ConcurrentDictionary<ulong, int> InterfaceInvokerArgumentsByAddress = new();
+
     /// <summary>
     /// Dict of address to "is this method analogue to il2cpp::vm::Exception::Raise"
     /// </summary>

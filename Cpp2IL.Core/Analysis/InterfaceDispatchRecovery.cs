@@ -33,6 +33,8 @@ public static class InterfaceDispatchRecovery
             }
         }
 
+        var rewroteInvokers = RewriteInvokerCalls(method, definitions);
+
         var vtableOffset = method.AppContext.ClassLayout.VTable;
         var matches = new List<Match>();
 
@@ -58,9 +60,60 @@ public static class InterfaceDispatchRecovery
             TryExciseLookup(cfg, match, definitions, homeBlock);
         }
 
-        if (matches.Count > 0)
+        if (matches.Count > 0 || rewroteInvokers)
             DeadCodeEliminator.Run(method);
     }
+
+    // A call of Invoker(slot, interface, obj, argument) is the call of the method in that slot of the interface, on the object.
+    // The unresolved call still has the registers it was made with: target, result, rcx, rdx, r8, r9, xmm0 to xmm3.
+    private static bool RewriteInvokerCalls(MethodAnalysisContext method, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        const int Slot = 2, Interface = 3, Object = 4, Argument = 5, FloatArgument = 9, RawOperands = 10;
+
+        var rewrote = false;
+
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Call } || instruction.Operands.Count != RawOperands
+                || instruction.Operands[0] is not Immediate target
+                || InterfaceInvokers.ArgumentCount(method.AppContext, target.UnsignedValue) is not { } arguments)
+                continue;
+
+            if (Constant(definitions, instruction.Operands[Interface]) is not TypeAnalysisContext declaringInterface
+                || !(declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true } || declaringInterface.IsInterface)
+                || Constant(definitions, instruction.Operands[Slot]) is not Immediate { Value: >= 0 and <= ushort.MaxValue } slot
+                || ResolveInterfaceSlot(declaringInterface, (int)slot.Value) is not { } resolved
+                || resolved.IsStatic || resolved.Parameters.Count != arguments || !ReturnsInRax(resolved))
+                continue;
+
+            var operands = new List<IOperand> { resolved };
+
+            if (!resolved.IsVoid)
+                operands.Add(instruction.Operands[1]);
+
+            operands.Add(instruction.Operands[Object]);
+
+            if (arguments == 1)
+                operands.Add(instruction.Operands[BaseCallingConventionResolver.IsFloatingPoint(resolved.Parameters[0].ParameterType) ? FloatArgument : Argument]);
+
+            instruction.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
+            instruction.SetOperands(operands);
+            rewrote = true;
+        }
+
+        return rewrote;
+    }
+
+    private static IOperand? Constant(Dictionary<LocalVariable, Instruction> definitions, IOperand operand) => operand switch
+    {
+        LocalVariable local => ChaseCopies(definitions, local) is { OpCode: OpCode.Move, Operands: [_, var source] } && source is not LocalVariable ? source : null,
+        _ => operand
+    };
+
+    // Floats come back in xmm0, which the unresolved call does not say it writes, and larger structs through a buffer that is passed first
+    private static bool ReturnsInRax(MethodAnalysisContext method)
+        => method.IsVoid || (!BaseCallingConventionResolver.IsFloatingPoint(method.ReturnType)
+                             && method.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(method) != true);
 
     private const int InvokeDataShift = 4; // sizeof(VirtualInvokeData) == 16
 

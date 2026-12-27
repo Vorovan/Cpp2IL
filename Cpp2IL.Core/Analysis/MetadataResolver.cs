@@ -346,22 +346,32 @@ public static class MetadataResolver
 
             // Handle methods with shared bodies
             var match = default(MethodAnalysisContext);
+            var matchedType = receiverType;
 
             for (var type = receiverType; type != null && match == null; type = type.BaseType)
             {
-                var matches = candidates.Where(c => !c.IsStatic && IsSameType(c.DeclaringType, type)).ToList();
+                var matches = candidates.Where(c => !c.IsStatic && SharesBodyWith(c.DeclaringType, type)).ToList();
 
                 if (matches.Count > 1 && callerIsCtor)
                     matches = matches.Where(c => c.Name == ".ctor").ToList();
 
                 if (matches.Count > 1)
+                    matches = matches.GroupBy(DefinitionOf).Select(group => group.First()).ToList();
+
+                if (matches.Count > 1)
+                    matches = WithoutExplicitImplementations(matches);
+
+                if (matches.Count > 1)
                     break;
 
                 match = matches.SingleOrDefault();
+                matchedType = type;
             }
 
             if (match == null)
                 continue;
+
+            match = OnTypeOf(match, matchedType);
 
             instruction.SetOperand(0, match);
             match.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, match);
@@ -412,6 +422,67 @@ public static class MetadataResolver
                 _ => null
             }
             : null;
+    }
+
+    // Whether what a candidate is declared on is the type of a receiver as far as the code goes. Every instantiation
+    // over reference types runs the one body that was compiled for the shared form of the type, so a List<GameObject>
+    // calls the code of List<System.__Canon>, or of List<__Il2CppFullySharedGenericType>, or of the List<T> that both are made from.
+    private static bool SharesBodyWith(TypeAnalysisContext? candidate, TypeAnalysisContext? receiver)
+    {
+        if (IsSameType(candidate, receiver))
+            return true;
+
+        if (receiver is not GenericInstanceTypeAnalysisContext receiverInstance)
+            return false;
+
+        if (ReferenceEquals(candidate, receiverInstance.GenericType))
+            return receiverInstance.GenericArguments.All(argument => !argument.IsValueType);
+
+        if (candidate is not GenericInstanceTypeAnalysisContext candidateInstance
+            || !ReferenceEquals(candidateInstance.GenericType, receiverInstance.GenericType)
+            || candidateInstance.GenericArguments.Count != receiverInstance.GenericArguments.Count)
+            return false;
+
+        for (var i = 0; i < candidateInstance.GenericArguments.Count; i++)
+        {
+            var compiled = candidateInstance.GenericArguments[i];
+            var actual = receiverInstance.GenericArguments[i];
+
+            if (!IsSameType(compiled, actual) && !(IsSharedForm(compiled) && !actual.IsValueType))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsSharedForm(TypeAnalysisContext argument) => argument.FullName is "System.__Canon" or "Unity.IL2CPP.Metadata.__Il2CppFullySharedGenericType";
+
+    // The method an instantiation is made from, or the method itself
+    private static MethodAnalysisContext DefinitionOf(MethodAnalysisContext method) => method is ConcreteGenericMethodAnalysisContext concrete ? concrete.BaseMethodContext : method;
+
+    // A member that implements an interface explicitly is named after it (System.Collections.IList.get_Item) and, with
+    // nothing in the code to tell them apart, shares its body with the public member that does the same thing
+    private static List<MethodAnalysisContext> WithoutExplicitImplementations(List<MethodAnalysisContext> methods)
+    {
+        var named = methods.Where(m => m.Name.LastIndexOf('.') <= 0).ToList();
+
+        return named.Count > 0 ? named : methods;
+    }
+
+    // The method as a member of the receiver's own instantiation, where what was found is the code that was compiled for the shared form
+    private static MethodAnalysisContext OnTypeOf(MethodAnalysisContext method, TypeAnalysisContext receiverType)
+    {
+        if (receiverType is not GenericInstanceTypeAnalysisContext receiverInstance
+            || IsSameType(method.DeclaringType, receiverInstance)
+            || method is ConcreteGenericMethodAnalysisContext { MethodGenericParameters.Count: > 0 })
+            return method;
+
+        var definition = DefinitionOf(method);
+
+        if (definition.GenericParameters.Count > 0 || !ReferenceEquals(definition.DeclaringType, receiverInstance.GenericType))
+            return method;
+
+        return new ConcreteGenericMethodAnalysisContext(definition, receiverInstance.GenericArguments, []);
     }
 
     // Concrete generic method contexts build their declaring type fresh rather than via the

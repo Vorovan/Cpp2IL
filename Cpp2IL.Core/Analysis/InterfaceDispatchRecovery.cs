@@ -33,9 +33,8 @@ public static class InterfaceDispatchRecovery
             }
         }
 
-        var changed = false;
-
         var vtableOffset = method.AppContext.ClassLayout.VTable;
+        var matches = new List<Match>();
 
         foreach (var block in cfg.Blocks.ToList())
         {
@@ -48,12 +47,18 @@ public static class InterfaceDispatchRecovery
                     continue;
 
                 RewriteDispatch(method, instruction, block, match, definitions);
-                TryExciseLookup(cfg, match, definitions, homeBlock);
-                changed = true;
+                matches.Add(match);
             }
         }
 
-        if (changed)
+        // Only once every call through a lookup is resolved can what still reads its result be called a leftover
+        foreach (var match in matches)
+        {
+            ReplaceLeftoverReads(cfg, match);
+            TryExciseLookup(cfg, match, definitions, homeBlock);
+        }
+
+        if (matches.Count > 0)
             DeadCodeEliminator.Run(method);
     }
 
@@ -137,26 +142,38 @@ public static class InterfaceDispatchRecovery
             || vtableImmediate.Value != vtableOffset)
             return null;
 
-        if (ChaseCopies(definitions, shifted) is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate { Value: InvokeDataShift }] })
+        if (ChaseCopies(definitions, shifted) is not { OpCode: OpCode.ShiftLeft, Operands: [_, var index, Immediate { Value: InvokeDataShift }] })
             return null;
 
-        var entryOffset = ChaseCopies(definitions, index);
+        return IsEntryOffset(definitions, index, slot) ? klassCandidate : null;
+    }
 
-        if (entryOffset is { OpCode: OpCode.Add, Operands: [_, LocalVariable beforeSlot, Immediate slotAddend] })
+    // The shifted index is interfaceOffsets[i].offset + slot, with the +slot folded away for slot 0
+    private static bool IsEntryOffset(Dictionary<LocalVariable, Instruction> definitions, IOperand index, int slot)
+    {
+        var entryOffset = index;
+
+        if (index is LocalVariable indexLocal
+            && ChaseCopies(definitions, indexLocal) is { OpCode: OpCode.Add, Operands: [_, var beforeSlot, Immediate slotAddend] })
         {
             if (slotAddend.Value != slot)
-                return null;
+                return false;
 
-            entryOffset = ChaseCopies(definitions, beforeSlot);
+            entryOffset = beforeSlot;
         }
         else if (slot != 0)
-            return null;
+            return false;
 
-        if (entryOffset is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: not null }] })
-            return null;
-
-        return klassCandidate;
+        return IsLoad(definitions, entryOffset);
     }
+
+    // A read from the interface offsets table, which the compiler either keeps in a register or folds into its one user
+    private static bool IsLoad(Dictionary<LocalVariable, Instruction> definitions, IOperand operand) => operand switch
+    {
+        MemoryOperand { Base: not null } => true,
+        LocalVariable local => ChaseCopies(definitions, local) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: not null }] },
+        _ => false
+    };
 
     private static Instruction? Definition(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
         => definitions.TryGetValue(local, out var definition) ? definition : null;
@@ -246,6 +263,29 @@ public static class InterfaceDispatchRecovery
 
             block.AddInstruction(new Instruction(-1, OpCode.Return, returnOperands));
             block.CalculateBlockType();
+        }
+    }
+
+    // Once the calls through a VirtualInvokeData are resolved, nothing needs what is in it. What still reads it is the
+    // compiler having left the method pointer or MethodInfo in a register, which an unresolved call further on takes up
+    // as an argument it never looks at. A constant says as much and lets the lookup behind it be cut out.
+    private static void ReplaceLeftoverReads(ISILControlFlowGraph cfg, Match match)
+    {
+        if (match.InvokeDataPhi.Destination is not LocalVariable invokeData)
+            return;
+
+        foreach (var block in cfg.Blocks)
+        {
+            foreach (var instruction in block.Instructions)
+            {
+                // operand 0 is a destination or a call target, neither of which is a leftover
+                for (var i = 1; i < instruction.Operands.Count; i++)
+                {
+                    if (instruction.Operands[i] is MemoryOperand { Index: null, Scale: 0, Addend: 0 or 8, Base: LocalVariable read }
+                        && ReferenceEquals(read, invokeData))
+                        instruction.SetOperand(i, new Immediate(0));
+                }
+            }
         }
     }
 

@@ -90,6 +90,9 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
     /// </summary>
     public readonly ConcurrentDictionary<ulong, int> ThrowHelperSearchDepthByAddress = new();
 
+    /// <summary>The small native functions whose bodies are put back into their callers, by address; null for the ones that are left as calls.</summary>
+    internal readonly ConcurrentDictionary<ulong, InstructionSets.X86HelperInliner.Helper?> InlinableHelpersByAddress = new();
+
     /// <summary>
     /// Dict of address to "is this method analogue to il2cpp::vm::Exception::Raise"
     /// </summary>

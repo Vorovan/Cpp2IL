@@ -188,6 +188,11 @@ public class SsaForm
 
                 foreach (var frontierBlock in frontier)
                 {
+                    // Nothing is read after the method has been left, and a phi where every way out comes together would
+                    // take as many sources as there are ways out, for every register.
+                    if (frontierBlock == graph.ExitBlock)
+                        continue;
+
                     // Only one phi per (block, register).
                     if (!hasPhi.Add(frontierBlock))
                         continue;

@@ -66,6 +66,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var unpacks = X86UnpackLanes.Analyze(body);
         var nanGuards = FindNanGuards(body);
 
+        // the small native checks and element accesses that are called instead of being written out here
+        body = X86HelperInliner.Expand(context.AppContext, body);
+
         foreach (var instruction in body)
         {
             // still an instruction as far as the jumps to it are concerned

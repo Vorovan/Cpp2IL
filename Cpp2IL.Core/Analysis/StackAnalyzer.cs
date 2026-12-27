@@ -70,17 +70,41 @@ public class StackAnalyzer
 
     // consider mov [reg], [stack pointer]
     // now we need to handle [reg] as if it were a stack pointer, forever.
-    // consider mov [reg], [stack pointer]
-    // now we need to handle [reg] as if it were a stack pointer, forever.
+    //
+    // A register that is made to point into the frame at the start, by a copy of the stack pointer or by lea rbp, [rsp-0xB8]
+    // as compilers do to address the locals of a large frame, is one for as long as nothing else is put in it. The
+    // register is of the caller to begin with, so it is saved first and put back at the end, which is no reason to
+    // stop following it.
     private void ResolveFrameAliases(ISILControlFlowGraph graph)
     {
         var aliases = new Dictionary<string, int>();
+        var definitions = new HashSet<Instruction>();
+        var saved = new Dictionary<string, int>();
 
         foreach (var instruction in graph.EntryBlock.Successors.SelectMany(b => b.Instructions))
         {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register destination, Register { Name: "rsp" }] }
-                && _instructionState.TryGetValue(instruction, out var atCopy))
-                aliases[destination.Name] = atCopy.Size;
+            if (!_instructionState.TryGetValue(instruction, out var atInstruction))
+                continue;
+
+            switch (instruction)
+            {
+                case { OpCode: OpCode.Move, Operands: [Register destination, Register { Name: "rsp" }] }:
+                    aliases[destination.Name] = atInstruction.Size;
+                    break;
+
+                // Only of a register that has been saved: it is the caller's, which nothing in this method has a use of the value
+                // of, and so is for this method to use as it likes. Any other has what its parameter was before it is made to
+                // point at the frame, and that is what the accesses ahead of that are of.
+                case { OpCode: OpCode.Move, Operands: [Register destination, AddressOf { Target: StackOffset addressed }] }
+                    when saved.ContainsKey(destination.Name):
+                    aliases[destination.Name] = atInstruction.Size + addressed.Offset;
+                    definitions.Add(instruction);
+                    break;
+
+                case { OpCode: OpCode.Move, Operands: [StackOffset slot, Register source] }:
+                    saved.TryAdd(source.Name, atInstruction.Size + slot.Offset);
+                    break;
+            }
         }
 
         if (aliases.Count == 0)
@@ -89,17 +113,39 @@ public class StackAnalyzer
         // Following a register that gets reassigned would need flow analysis, so stop trusting it entirely
         foreach (var instruction in graph.Instructions)
         {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register { Name: "rsp" }] })
+            if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register { Name: "rsp" }] } || definitions.Contains(instruction))
                 continue;
 
-            if (instruction.Destination is Register written)
-                aliases.Remove(written.Name);
+            if (instruction.Destination is not Register written)
+                continue;
+
+            // the caller's value, back from where it was saved
+            if (instruction is { OpCode: OpCode.Move, Operands: [_, StackOffset restored] }
+                && saved.TryGetValue(written.Name, out var savedSlot)
+                && _instructionState.TryGetValue(instruction, out var atRestore) && atRestore.Size + restored.Offset == savedSlot)
+                continue;
+
+            aliases.Remove(written.Name);
         }
+
+        if (aliases.Count == 0)
+            return;
 
         foreach (var instruction in graph.Instructions)
         {
             if (!_instructionState.TryGetValue(instruction, out var state))
                 continue;
+
+            // the address of something in the frame, worked out from the register
+            if (instruction is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [Register { Name: not null } target, Register { Name: var aliased }, Immediate displacement] }
+                && !target.Name.StartsWith("TEMP", StringComparison.Ordinal) && aliases.TryGetValue(aliased, out var aliasedOffset))
+            {
+                var addressed = aliasedOffset + (instruction.OpCode == OpCode.Add ? displacement.Value : -displacement.Value);
+
+                instruction.OpCode = OpCode.Move;
+                instruction.SetOperands(target, new AddressOf(new StackOffset((int)(addressed - state.Size))));
+                continue;
+            }
 
             for (var i = 0; i < instruction.Operands.Count; i++)
             {

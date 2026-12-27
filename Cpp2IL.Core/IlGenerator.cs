@@ -357,7 +357,8 @@ public static class IlGenerator
                     // the constructor declares (i.e. drop methodInfo)
                     var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructor.Parameters.Count).ToList();
                     for (var i = 0; i < constructorArgs.Count; i++)
-                        LoadOperand(constructorArgs[i], method, locals, writeLine, constructor.Parameters[i].ParameterType, retyper);
+                        LoadOperand(ByValueArgument(constructorArgs[i], constructor.Parameters[i].ParameterType), method, locals, writeLine,
+                            constructor.Parameters[i].ParameterType, retyper);
 
                     instructions.Add(CilOpCodes.Newobj, constructor.ToMethodDescriptor());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper);
@@ -476,7 +477,7 @@ public static class IlGenerator
                     var parameterType = targetMethod.Parameters[i].ParameterType;
 
                     if (i < availableArgs)
-                        LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType, retyper);
+                        LoadOperand(ByValueArgument(instruction.Operands[callParamIndex + i], parameterType), method, locals, writeLine, parameterType, retyper);
                     else
                         PushDefaultOf(parameterType, instructions);
                 }
@@ -721,6 +722,19 @@ public static class IlGenerator
 
     private static bool IsThirtyTwoBitInteger(TypeAnalysisContext type) =>
         type.FullName is "System.Int32" or "System.UInt32" || type.IsEnumType && TypeSizes.ScalarSize(type) == 4;
+
+    /// <summary>
+    /// A struct too wide for a register goes to a callee by the address of a copy in the Windows x64 convention, while
+    /// the IL passes the value itself. So the address of a local that holds the very struct the parameter takes stands
+    /// for the local. This is for arguments only: the receiver of a struct's method really is the address, and any other
+    /// address, of a local of another type, has no value to stand for.
+    /// </summary>
+    private static IOperand ByValueArgument(IOperand argument, TypeAnalysisContext parameterType) =>
+        argument is AddressOf { Target: LocalVariable { IsThis: false, Type: { IsValueType: true } held } passed }
+        && parameterType is { IsValueType: true, IsEnumType: false }
+        && (ReferenceEquals(held, parameterType) || held.FullName == parameterType.FullName)
+            ? passed
+            : argument;
 
     private static void LoadOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,

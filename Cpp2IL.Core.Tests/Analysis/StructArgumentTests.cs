@@ -20,7 +20,7 @@ namespace Cpp2IL.Core.Tests.Analysis;
 /// </summary>
 public class StructArgumentTests
 {
-    private const ulong PassAt = 0x190000000, CtorAt = 0x190001000, UseAt = 0x190002000;
+    private const ulong PassAt = 0x190000000, CtorAt = 0x190001000, UseAt = 0x190002000, MakeAt = 0x190003000, UseDaylightAt = 0x190004000;
 
     private AsmResolver.DotNet.TypeDefinition _recoveredPanel = null!;
 
@@ -43,6 +43,15 @@ public class StructArgumentTests
         app.MethodsByAddress[UseAt] = [gui.InjectMethodContext("Use", sys.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, context)];
 
         panel.Methods.Add(new BytesMethod(panel, "Pass", PassAt, AssemblePass(), sys.SystemVoidType));
+
+        // two DateTimes and a TimeSpan, which are structs themselves
+        var daylight = app.GetAssemblyByName("mscorlib")!.GetTypeByFullName("System.Globalization.DaylightTimeStruct")!;
+        var date = app.GetAssemblyByName("mscorlib")!.GetTypeByFullName("System.DateTime")!;
+        var span = app.GetAssemblyByName("mscorlib")!.GetTypeByFullName("System.TimeSpan")!;
+
+        app.MethodsByAddress[UseDaylightAt] = [gui.InjectMethodContext("UseDaylight", sys.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, daylight)];
+
+        panel.Methods.Add(new BytesMethod(panel, "Make", MakeAt, AssembleMake(), sys.SystemVoidType, date, date, span));
 
         var assemblies = new AsmResolverDllOutputFormatIlRecovery().BuildAssemblies(app);
 
@@ -73,6 +82,36 @@ public class StructArgumentTests
 
         // the state is loaded last, and the address of the struct before it
         Assert.That(Body.Take(Body.IndexOf(call)).Any(i => i.OpCode.Code is CilCode.Ldloca or CilCode.Ldloca_S), Is.True, "address loaded for the constructor");
+    }
+
+    [Test]
+    public void AStructWithAStructInItIsPutTogetherFromItsMembers()
+    {
+        var body = _recoveredPanel.Methods.First(m => m.Name == "Make").CilMethodBody!;
+        var stored = body.Instructions.Where(i => i.OpCode.Code == CilCode.Stfld).Select(i => ((AsmResolver.DotNet.IFieldDescriptor)i.Operand!).Name!.ToString()).ToList();
+        var call = body.Instructions.Single(i => i.OpCode.Code == CilCode.Call && CalledMethod(i) == "UseDaylight");
+
+        Assert.That(stored, Is.EquivalentTo(new[] { "Start", "End", "Delta" }));
+        Assert.That(body.Instructions[body.Instructions.IndexOf(call) - 1].IsLdloc(), Is.True, "the struct itself is passed");
+    }
+
+    private static byte[] AssembleMake()
+    {
+        var a = new Assembler(64);
+
+        // the members are stored next to each other on the stack, and Gui.UseDaylight is given the address of the first
+        a.sub(rsp, 0x48);
+        a.mov(__[rsp + 0x20], rcx);
+        a.mov(__[rsp + 0x28], rdx);
+        a.mov(__[rsp + 0x30], r8);
+        a.lea(rcx, __[rsp + 0x20]);
+        a.call(UseDaylightAt);
+        a.add(rsp, 0x48);
+        a.ret();
+
+        var stream = new MemoryStream();
+        a.Assemble(new StreamCodeWriter(stream), MakeAt);
+        return stream.ToArray();
     }
 
     private static string? CalledMethod(CilInstruction instruction) => (instruction.Operand as AsmResolver.DotNet.IMethodDescriptor)?.Name;

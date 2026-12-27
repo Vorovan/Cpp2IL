@@ -378,7 +378,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (ConvertedIsil.Count == 0)
             return; //Nothing to do, empty function
 
-        ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil);
+        var indirectCalls = StackAggregateRecovery.IndirectCallIndices(this, ConvertedIsil);
+
+        RunAnalysisPasses();
+
+        // What an indirect call calls is only known now. If it takes a struct by value, the stores that made the copy
+        // it is passed by the address of were not looked for, so everything is done again, knowing where those calls go.
+        if (StackAggregateRecovery.FindCalleeHints(this, indirectCalls) is { } hints)
+            AnalyzeAgainWith(hints);
+    }
+
+    private void RunAnalysisPasses()
+    {
+        ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil!);
 
         // Indirect jumps/calls should probably be resolved here before stack analysis
 
@@ -484,6 +496,57 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ProbeDump.Capture(this, "post-dce");
         ProbeDump.Summarise(this, "post-dce", _probeWatch?.ElapsedMilliseconds ?? 0);
     }
+
+    /// <summary>
+    /// The second analysis of a method whose first one found out what some indirect calls call. What the first made of
+    /// the method stays the result unless the second finishes and has those calls as the first did.
+    /// </summary>
+    private void AnalyzeAgainWith(Dictionary<int, MethodAnalysisContext> hints)
+    {
+        var first = (ConvertedIsil, ControlFlowGraph, DominatorInfo, Locals, ParameterLocals, ParameterOperands, AnalysisWarnings);
+        var agreed = false;
+
+        try
+        {
+            ConvertedIsil = AppContext.InstructionSet.GetIsilFromMethod(this);
+            ParameterOperands = AppContext.InstructionSet.GetParameterOperandsFromMethod(this);
+            ControlFlowGraph = null;
+            DominatorInfo = null;
+            Locals = [];
+            ParameterLocals = [];
+            AnalysisWarnings = [];
+            CalleeHints = hints;
+
+            RunAnalysisPasses();
+
+            agreed = StackAggregateRecovery.CallsAreAsHinted(this, hints);
+        }
+        catch (Exception e)
+        {
+            Logger.VerboseNewline($"\t\t\tSecond analysis of {FullName} failed, keeping the first: {e.Message}", "MAC");
+        }
+        finally
+        {
+            CalleeHints = null;
+        }
+
+        if (agreed)
+        {
+            UsedCalleeHints = true;
+            return;
+        }
+
+        (ConvertedIsil, ControlFlowGraph, DominatorInfo, Locals, ParameterLocals, ParameterOperands, AnalysisWarnings) = first;
+    }
+
+    /// <summary>
+    /// What the first analysis found the indirect calls of the method to call, by the index of the call among the lifted
+    /// instructions. Only set during the second analysis, which is where it is of use: see <see cref="StackAggregateRecovery"/>.
+    /// </summary>
+    internal Dictionary<int, MethodAnalysisContext>? CalleeHints;
+
+    /// <summary>Whether what the analysis made of the method is that of the second, see <see cref="CalleeHints"/>.</summary>
+    internal bool UsedCalleeHints;
 
     private Stopwatch? _probeWatch;
 

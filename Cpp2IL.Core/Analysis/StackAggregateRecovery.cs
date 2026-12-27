@@ -48,7 +48,7 @@ public static class StackAggregateRecovery
                     instruction.OpCode = OpCode.Part;
                     instruction.SetOperands(part, spilled, new Immediate(delta), new Immediate(instruction.AccessWidth), slice);
                 }
-                else if (composeArguments && instruction.IsCall)
+                else if (composeArguments && (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall))
                     i += ComposeArguments(method, block, i, ref composed);
             }
         }
@@ -59,24 +59,33 @@ public static class StackAggregateRecovery
     {
         var call = block.Instructions[index];
 
-        if (call.Operands[0] is not Immediate target
-            || !method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates) || candidates.Count == 0)
+        if (!TryFindCallees(method, call, out var candidates))
             return 0;
 
         // the call may stand for several methods that share one body; only what they agree on can be relied upon
         var callee = candidates[0];
-        if (candidates.Any(c => c.IsStatic != callee.IsStatic || c.Parameters.Count != callee.Parameters.Count))
+        var returnsViaBuffer = ReturnsViaHiddenBuffer(callee);
+        if (candidates.Any(c => c.IsStatic != callee.IsStatic || c.Parameters.Count != callee.Parameters.Count || ReturnsViaHiddenBuffer(c) != returnsViaBuffer))
             return 0;
 
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-        var firstParameter = (call.OpCode == OpCode.Call ? 2 : 1) + (callee.IsStatic ? 0 : 1);
+
+        // Where the parameters begin among the operands: after the target and the result. A call known when it was lifted
+        // has the operands of what it calls, where the address a large result is written to is left out; an indirect
+        // call has every argument register, and that address is the first of them.
+        // A call of an invoker has every argument register too, with the slot and the interface ahead of the object.
+        var firstParameter = IsInvokerCall(method, call)
+            ? FirstInvokerArgument
+            : (call.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1)
+              + (call.OpCode == OpCode.IndirectCall && returnsViaBuffer ? 1 : 0)
+              + (callee.IsStatic ? 0 : 1);
         var inserted = 0;
 
         for (var p = 0; p < callee.Parameters.Count && firstParameter + p < call.Operands.Count; p++)
         {
             var type = callee.Parameters[p].ParameterType;
 
-            if (!type.IsValueType || type.IsEnumType || TypeSizes.UnboxedSize(type, pointerSize) is 0 or 1 or 2 or 4 or 8
+            if (!PassedByAddress(type, pointerSize)
                 || candidates.Any(c => c.Parameters[p].ParameterType.FullName != type.FullName)
                 || call.Operands[firstParameter + p] is not Register argument
                 || FindAddressTake(block, index + inserted, argument) is not { } taken
@@ -121,18 +130,133 @@ public static class StackAggregateRecovery
             inserted++;
             call.SetOperand(firstParameter + p, value);
 
-            // left in place the lea would count as a write by the callee, hiding the parts from the Pack
-            addressTake.OpCode = OpCode.Nop;
-            addressTake.SetOperands();
+            // Left in place the lea would count as a write by the callee, hiding the parts from the Pack. The register
+            // is still set to something, or whatever it held before would seem to be read by all that lists it later,
+            // which keeps the lookup of an interface method the call goes through from being cut out.
+            addressTake.OpCode = OpCode.Move;
+            addressTake.SetOperands(argument, new Immediate(0));
         }
 
         return inserted;
     }
 
+    // The methods a call may be to, as far as is known by now
+    private static bool TryFindCallees(MethodAnalysisContext method, Instruction call, out List<MethodAnalysisContext> callees)
+    {
+        if (call.Operands[0] is Immediate target && method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var found) && found.Count > 0)
+        {
+            callees = found;
+            return true;
+        }
+
+        // where a call goes is not known before the types are, so an indirect call, or one through an invoker,
+        // is to what the first pass found it to be
+        if ((call.OpCode == OpCode.IndirectCall || IsInvokerCall(method, call)) && method.CalleeHints?.TryGetValue(call.Index, out var hinted) == true)
+        {
+            callees = [hinted];
+            return true;
+        }
+
+        callees = [];
+        return false;
+    }
+
+    // target, result, slot, interface, object, then the arguments the invoker passes on
+    private const int FirstInvokerArgument = 5;
+
+    private static bool IsInvokerCall(MethodAnalysisContext method, Instruction call)
+        => call is { OpCode: OpCode.Call, Operands: [Immediate target, ..] }
+           && call.Operands.Count > FirstInvokerArgument
+           && !method.AppContext.MethodsByAddress.ContainsKey(target.UnsignedValue)
+           && InterfaceInvokers.ArgumentCount(method.AppContext, target.UnsignedValue) != null;
+
+    // A struct of any size but those of a register is not passed in one: the caller makes a copy and passes its address
+    private static bool PassedByAddress(TypeAnalysisContext type, int pointerSize)
+        => type.IsValueType && !type.IsEnumType && TypeSizes.UnboxedSize(type, pointerSize) is not (0 or 1 or 2 or 4 or 8);
+
+    private static bool ReturnsViaHiddenBuffer(MethodAnalysisContext callee)
+        => callee.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(callee) == true;
+
     /// <summary>
-    /// A run of four-byte members the compiler put in the slots with one wide move: two floats of a Vector3 together,
-    /// or all four of a Quaternion, from a load of the same width. The slot is of no use as the parts then, since it
-    /// holds the whole, so each member is read again from where the whole came from, right after the load that did it.
+    /// Which of the lifted instructions are calls whose method is only found by the analysis, by index: the indirect ones
+    /// and those through an invoker. They are told apart by it since the instructions
+    /// themselves are turned into direct calls as the analysis goes on, and a second lifting gives the same indices.
+    /// </summary>
+    internal static HashSet<int> IndirectCallIndices(MethodAnalysisContext method, List<Instruction> lifted)
+        => [.. lifted.Where(instruction => instruction.OpCode == OpCode.IndirectCall || IsInvokerCall(method, instruction)).Select(instruction => instruction.Index)];
+
+    /// <summary>
+    /// The methods that calls to somewhere known only at run time turned out to be to, where the arguments of such a
+    /// call include a struct that was passed by the address of a copy and still is, because which struct it is
+    /// was not known when <see cref="Run"/> looked for the stores that made the copy. Keyed by the index of the call
+    /// among the lifted instructions, so that a second analysis of the method can have them from the start.
+    /// </summary>
+    /// <returns>Null where there is no call of that kind</returns>
+    internal static Dictionary<int, MethodAnalysisContext>? FindCalleeHints(MethodAnalysisContext method, HashSet<int> indirectCalls)
+    {
+        if (indirectCalls.Count == 0 || method.AppContext.Binary is not PE { is32Bit: false })
+            return null;
+
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        Dictionary<int, MethodAnalysisContext>? hints = null;
+
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        {
+            foreach (var call in block.Instructions)
+            {
+                if (!call.IsCall || !indirectCalls.Contains(call.Index) || call.Operands[0] is not MethodAnalysisContext callee)
+                    continue;
+
+                // by now the operands are the parameters, with the result and what is called ahead of them
+                var firstParameter = (call.OpCode is OpCode.CallVoid ? 1 : 2) + (callee.IsStatic ? 0 : 1);
+
+                for (var p = 0; p < callee.Parameters.Count && firstParameter + p < call.Operands.Count; p++)
+                {
+                    var type = callee.Parameters[p].ParameterType;
+
+                    if (PassedByAddress(type, pointerSize) && PrimitiveFields(type) != null && call.Operands[firstParameter + p] is AddressOf { Target: LocalVariable })
+                    {
+                        (hints ??= []).TryAdd(call.Index, callee);
+                        break;
+                    }
+                }
+            }
+        }
+
+        return hints;
+    }
+
+    /// <summary>
+    /// Whether the calls that the hints are for are to the methods they say, which a second analysis can come to
+    /// differently where what it made of the types did not agree with the first.
+    /// </summary>
+    internal static bool CallsAreAsHinted(MethodAnalysisContext method, Dictionary<int, MethodAnalysisContext> hints)
+    {
+        var found = new HashSet<int>();
+
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        {
+            foreach (var call in block.Instructions)
+            {
+                if (!call.IsCall || !hints.TryGetValue(call.Index, out var hinted))
+                    continue;
+
+                if (call.Operands[0] is not MethodAnalysisContext callee
+                    || !ReferenceEquals(callee, hinted) && (callee.UnderlyingPointer != hinted.UnderlyingPointer || callee.FullName != hinted.FullName))
+                    return false;
+
+                found.Add(call.Index);
+            }
+        }
+
+        return found.Count == hints.Count;
+    }
+
+    /// <summary>
+    /// A run of members the compiler put in the slots with one wide move: two floats of a Vector3 together, all four of
+    /// a Quaternion, or the reference and the enum of a StreamingContext, from a load of the same width. The slot is of
+    /// no use as the parts then, since it holds the whole, so each member is read again from where the whole came
+    /// from, right after the load that did it.
     /// </summary>
     /// <param name="lanes">The loads of the members, to go after <paramref name="load"/>, each of a register of its own</param>
     private static bool TryFindWideCopy(Block block, int index, int slot, List<(FieldAnalysisContext Field, long Offset, long Size)> fields, int first,
@@ -140,10 +264,12 @@ public static class StackAggregateRecovery
     {
         foreach (var width in new[] { 16, 8 })
         {
-            var run = width / 4;
+            // the members the move would have taken in, from the first on; what lies between them is padding
+            var run = 0;
+            while (first + run < fields.Count && fields[first + run].Offset + fields[first + run].Size <= fields[first].Offset + width)
+                run++;
 
-            if (first + run > fields.Count
-                || Enumerable.Range(0, run).Any(lane => fields[first + lane].Size != 4 || fields[first + lane].Offset != fields[first].Offset + 4 * lane))
+            if (run < 2)
                 continue;
 
             var start = slot + (int)fields[first].Offset;
@@ -172,9 +298,12 @@ public static class StackAggregateRecovery
                     load = found;
                     lanes = Enumerable.Range(0, run)
                         .Select(lane => new Instruction(found.Index, OpCode.Move, new Register(null, $"{name}_{lane}"),
-                            new MemoryOperand(memory.Base, memory.Index, memory.Addend + 4 * lane, memory.Scale) { Width = 4 })
+                            new MemoryOperand(memory.Base, memory.Index, memory.Addend + fields[first + lane].Offset - fields[first].Offset, memory.Scale)
+                            {
+                                Width = (int)fields[first + lane].Size
+                            })
                         {
-                            AccessWidth = 4
+                            AccessWidth = (int)fields[first + lane].Size
                         })
                         .ToList();
 
@@ -392,6 +521,10 @@ public static class StackAggregateRecovery
 
             var size = TypeSizes.ScalarSize(field.FieldType);
 
+            // a struct inside, which fits a register, is moved about as one part like any other member
+            if (size == 0 && field.FieldType.IsValueType)
+                size = TypeSizes.UnboxedSize(field.FieldType, type.AppContext.Binary.PointerSizeBytes) is var nested and (1 or 2 or 4 or 8 or 16) ? nested : 0;
+
             if (size == 0)
                 return null;
 
@@ -433,6 +566,25 @@ public static class StackAggregateRecovery
                                                     && field.Offset == offset && TypeSizes.ScalarSize(field.FieldType) == width);
     }
 
+    // The struct that every one of the parts is the member of, where they are the members of one of this type, all of them
+    private static LocalVariable? CopiedWhole(TypeAnalysisContext type, List<(FieldAnalysisContext Field, long Offset, long Size)> fields, List<IOperand> parts)
+    {
+        LocalVariable? whole = null;
+
+        for (var i = 0; i < fields.Count; i++)
+        {
+            if (parts[i] is not FieldReference { Local: { IsThis: false, Type: { IsValueType: true } held } local } reference
+                || held != type && held.FullName != type.FullName
+                || reference.Field.Name != fields[i].Field.Name || reference.Offset != fields[i].Offset
+                || whole != null && !ReferenceEquals(whole, local))
+                return null;
+
+            whole = local;
+        }
+
+        return whole;
+    }
+
     /// <summary>
     /// Turns each <see cref="OpCode.Pack"/> into stores to the fields of the value it builds. Where the value is not
     /// a struct the parts fit, only the low part is moved, as the load by itself would have done.
@@ -466,6 +618,25 @@ public static class StackAggregateRecovery
                 {
                     value.Type ??= type;
                     block.Instructions.RemoveAt(i);
+
+                    // a copy of a struct as it was, member by member, is the struct
+                    if (CopiedWhole(type, fields, parts) is { } whole)
+                    {
+                        block.Instructions.Insert(i, new Instruction(instruction.Index, OpCode.Move, value, whole));
+
+                        // the call right after, which the copy was made for, is passed the struct itself: nothing could
+                        // have changed it in between, and a struct that is passed is copied for the callee anyway
+                        if (i + 1 < block.Instructions.Count && block.Instructions[i + 1] is { IsCall: true } call)
+                        {
+                            for (var operand = 0; operand < call.Operands.Count; operand++)
+                            {
+                                if (ReferenceEquals(call.Operands[operand], value))
+                                    call.SetOperand(operand, whole);
+                            }
+                        }
+
+                        continue;
+                    }
 
                     foreach (var ((field, offset, _), part) in fields.Zip(parts, (field, part) => (field, part)))
                         block.Instructions.Insert(i++, new Instruction(instruction.Index, OpCode.Move, new FieldReference(field, value, (int)offset), part));

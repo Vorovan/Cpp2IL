@@ -529,6 +529,38 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Vdivss, context), ConvertScalarFloatOperand(instruction, 2, instruction.Mnemonic is Mnemonic.Vdivss, context));
                 break;
 
+            // Scalar square root. CIL has no instruction for it, but a game gets one by calling System.Math.Sqrt (and
+            // Mathf.Sqrt is (float)Math.Sqrt(f)), so that is the call written. The call has a destination of its own and
+            // is not an unknown callee, so nothing else is clobbered the way it is by a call to a method.
+            case Mnemonic.Sqrtss: // DEST[31:0] = sqrt(SRC[31:0]); the rest of DEST is kept
+            case Mnemonic.Sqrtsd:
+            case Mnemonic.Vsqrtss: // DEST[31:0] = sqrt(SRC2[31:0]); the rest of DEST comes from SRC1
+            case Mnemonic.Vsqrtsd:
+            {
+                var squareRoot = ResolveSquareRoot(context.AppContext);
+
+                if (squareRoot == null)
+                    goto default;
+
+                var isSingle = instruction.Mnemonic is Mnemonic.Sqrtss or Mnemonic.Vsqrtss;
+                var radicand = ConvertScalarFloatOperand(instruction, instruction.OpCount - 1, isSingle, context);
+
+                if (!isSingle)
+                {
+                    Add(instruction.IP, ISIL.OpCode.Call, squareRoot, ConvertOperand(instruction, 0), radicand);
+                    break;
+                }
+
+                // Math.Sqrt takes and returns a double, so a single is widened for it and narrowed again
+                var widened = new ISIL.Register(null, $"radicand_{instruction.IP}");
+                var root = new ISIL.Register(null, $"root_{instruction.IP}");
+
+                Add(instruction.IP, ISIL.OpCode.Convert, widened, radicand, context.AppContext.SystemTypes.SystemDoubleType);
+                Add(instruction.IP, ISIL.OpCode.Call, squareRoot, root, widened);
+                Add(instruction.IP, ISIL.OpCode.Convert, ConvertOperand(instruction, 0), root, context.AppContext.SystemTypes.SystemSingleType);
+                break;
+            }
+
             case Mnemonic.Ret:
                 // TODO: Verify correctness of operation with Vectors.
 
@@ -1343,6 +1375,18 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
         //Only addend
         return new ISIL.MemoryOperand(addend: (long)instruction.MemoryDisplacement64);
+    }
+
+    /// <summary>
+    /// <c>static double System.Math.Sqrt(double)</c> of the game's corlib, or null where the game has no such method,
+    /// which leaves the instruction reported as one that is not implemented, as it was.
+    /// </summary>
+    private static MethodAnalysisContext? ResolveSquareRoot(ApplicationAnalysisContext app)
+    {
+        var doubleType = app.SystemTypes.SystemDoubleType;
+
+        return doubleType.DeclaringAssembly.GetTypeByFullName("System.Math")?.Methods.FirstOrDefault(m =>
+            m.IsStatic && m.Name == "Sqrt" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType == doubleType);
     }
 
     /// <summary>

@@ -31,11 +31,7 @@ public static class AsmResolverAssemblyPopulator
             PopulateGenericParamsForType(typeCtx, typeDefinition);
 
             //Set base type
-            if(asmCtx.AppContext.MetadataVersion >= 35 && typeCtx is {Definition.IsEnumType: true })
-                //v35 restructures this a bit so that enums now directly inherit from their primitive type, so we need to explicitly set this to enum
-                typeDefinition.BaseType = typeCtx.AppContext.SystemTypes.EnumType.ToTypeSignature().ToTypeDefOrRef();
-            else
-                typeDefinition.BaseType = typeCtx.BaseType?.ToTypeSignature().ToTypeDefOrRef();
+            typeDefinition.BaseType = typeCtx.BaseType?.ToTypeSignature().ToTypeDefOrRef();
 
             //Set interfaces
             foreach (var interfaceType in typeCtx.InterfaceContexts)
@@ -282,7 +278,8 @@ public static class AsmResolverAssemblyPopulator
                     CopyCustomAttributes(field, field.GetExtraData<FieldDefinition>("AsmResolverField")!.CustomAttributes);
 
                 foreach (var property in type.Properties)
-                    CopyCustomAttributes(property, property.GetExtraData<PropertyDefinition>("AsmResolverProperty")!.CustomAttributes);
+                    if (property.GetExtraData<PropertyDefinition>("AsmResolverProperty") is { } propDef)
+                        CopyCustomAttributes(property, propDef.CustomAttributes);
 
                 foreach (var eventDefinition in type.Events)
                     CopyCustomAttributes(eventDefinition, eventDefinition.GetExtraData<EventDefinition>("AsmResolverEvent")!.CustomAttributes);
@@ -432,6 +429,9 @@ public static class AsmResolverAssemblyPopulator
     {
         foreach (var propertyCtx in typeContext.Properties)
         {
+            if (propertyCtx.Getter == null && propertyCtx.Setter == null)
+                continue;
+
             var propertyTypeSig = propertyCtx.ToTypeSignature();
             var propertySignature = propertyCtx.IsStatic
                 ? PropertySignature.CreateStatic(propertyTypeSig)

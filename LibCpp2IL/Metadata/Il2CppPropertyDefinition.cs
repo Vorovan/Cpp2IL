@@ -12,7 +12,7 @@ public class Il2CppPropertyDefinition : ReadableClass, IIl2CppTokenProvider
     public Il2CppVariableWidthIndex<Il2CppMethodDefinition> set;
     public uint attrs;
     [Version(Max = 24)] public int customAttributeIndex;
-    public uint token;
+    public uint token; //Not stored from v112, computed by Il2CppMetadata
 
     [NonSerialized] private Il2CppTypeDefinition? _type;
 
@@ -33,15 +33,20 @@ public class Il2CppPropertyDefinition : ReadableClass, IIl2CppTokenProvider
 
     public string? Name { get; private set; }
 
-    public Il2CppMethodDefinition? Getter => get.IsNull || DeclaringType == null ? null : OwningContext.Metadata.GetMethodDefinitionFromIndex(DeclaringType.FirstMethodIdx + get);
+    public Il2CppMethodDefinition? Getter => get.IsNull || DeclaringType == null ? null : DeclaringType.GetMethodAtLocalIndex(get.Value);
 
-    public Il2CppMethodDefinition? Setter => set.IsNull || DeclaringType == null ? null : OwningContext.Metadata.GetMethodDefinitionFromIndex(DeclaringType.FirstMethodIdx + set);
+    public Il2CppMethodDefinition? Setter => set.IsNull || DeclaringType == null ? null : DeclaringType.GetMethodAtLocalIndex(set.Value);
 
-    public Il2CppTypeReflectionData? PropertyType => Getter == null ? Setter!.Parameters![0].Type : Getter!.ReturnType;
+    public Il2CppTypeReflectionData? PropertyType => Getter != null
+        ? Getter.ReturnType
+        : Setter?.Parameters is { Length: > 0 } parameters ? parameters[0].Type : null;
 
-    public Il2CppType? RawPropertyType => Getter == null ? Setter!.Parameters![0].RawType : Getter!.RawReturnType;
+    //nb this can be null if both the getter and setter are stripped
+    public Il2CppType? RawPropertyType => Getter != null
+        ? Getter.RawReturnType
+        : Setter?.Parameters is { Length: > 0 } parameters ? parameters[0].RawType : null;
 
-    public bool IsStatic => Getter == null ? Setter!.IsStatic : Getter!.IsStatic;
+    public bool IsStatic => Getter?.IsStatic ?? Setter?.IsStatic ?? false;
     public uint Token => token;
 
     public override void Read(ClassReadingBinaryReader reader)
@@ -60,6 +65,7 @@ public class Il2CppPropertyDefinition : ReadableClass, IIl2CppTokenProvider
         if (IsAtMost(24f))
             customAttributeIndex = reader.ReadInt32();
 
-        token = reader.ReadUInt32();
+        if (IsLessThan(112)) //v112+: computed from the image's property start by Il2CppMetadata
+            token = reader.ReadUInt32();
     }
 }

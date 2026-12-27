@@ -74,38 +74,20 @@ public static class IlGenerator
 
         definition.CilMethodBody = body;
 
-        // Make sure context.Locals actually has all locals (idk why it doesn't sometimes)
-        foreach (var operand in context.ControlFlowGraph.Instructions.SelectMany(i => i.Operands))
+        // Make sure context.Locals actually has all locals
+        var existingLocals = new HashSet<LocalVariable>(context.Locals);
+        var addLocalState = (existingLocals, context.Locals);
+        foreach (var block in context.ControlFlowGraph.Blocks)
         {
-            LocalVariable? local = null;
-
-            if (operand is FieldReference field)
-                local = field.Local;
-
-            if (operand is LocalVariable local2)
-                local = local2;
-
-            if (operand is MemoryOperand memory && memory.Base is LocalVariable local3)
-                local = local3;
-
-            var elementOperand = operand is AddressOf { Target: ArrayAccess elementAddress } ? elementAddress : operand;
-
-            if (elementOperand is ArrayAccess arrayAccess)
+            var blockInstructions = block.Instructions;
+            for (var i = 0; i < blockInstructions.Count; i++)
             {
-                local = arrayAccess.Array;
-
-                if (arrayAccess.Index is LocalVariable index && !context.Locals.Contains(index))
-                    context.Locals.Add(index);
+                blockInstructions[i].ForEachAllLocal(addLocalState, static (local, s) =>
+                {
+                    if (s.existingLocals.Add(local))
+                        s.Locals.Add(local);
+                });
             }
-
-            if (operand is ArrayLength arrayLength)
-                local = arrayLength.Array;
-
-            if (operand is AddressOf { Target: LocalVariable addressed })
-                local = addressed;
-
-            if (local != null && !context.Locals.Contains(local))
-                context.Locals.Add(local);
         }
 
         var retyper = new LocalRetyper(context);
@@ -165,7 +147,8 @@ public static class IlGenerator
             if (lastInstruction.OpCode == OpCode.ConditionalJump)
             {
                 var trueTarget = TryResolveJumpTargetBlock(lastInstruction, context.ControlFlowGraph);
-                var falseSuccessor = block.Successors.FirstOrDefault(s => s != trueTarget && s != context.ControlFlowGraph.ExitBlock);
+                var falseSuccessor = block.Successors.FirstOrDefault(s => s != trueTarget && s != context.ControlFlowGraph.ExitBlock)
+                    ?? (trueTarget != null && trueTarget != context.ControlFlowGraph.ExitBlock && block.Successors.Contains(trueTarget) ? trueTarget : null);
                 if (falseSuccessor == null) continue;
                 var bridge = new CilInstruction(CilOpCodes.Br, new CilInstructionLabel());
                 definition.CilMethodBody!.Instructions.Add(bridge);
@@ -336,6 +319,16 @@ public static class IlGenerator
                     LoadOperand(target.Index, method, locals, writeLine);
                     LoadOperand(instruction.Operands[1], method, locals, writeLine, stored, retyper);
                     instructions.Add(CilOpCodes.Stelem, stored.ToTypeSignature().ToTypeDefOrRef());
+                    break;
+                }
+
+                if (instruction.Operands[0] is MemoryOperand { Index: null, Addend: 0, Scale: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } byRefTarget })
+                {
+                    LoadLocal(byRefTarget, method, locals);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, referent, retyper);
+                    instructions.Add(referent.IsValueType
+                        ? new CilInstruction(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef())
+                        : new CilInstruction(CilOpCodes.Stind_Ref));
                     break;
                 }
 
@@ -594,20 +587,40 @@ public static class IlGenerator
                     && TryEmitExactTypeComparison(instruction, context, method, locals, writeLine, retyper))
                     break;
 
-                // Float arithmetic on a promoted integer operand needs an explicit conversion, so both
-                // operands are coerced to the (float) result type. A no-op when they already match.
-                var floatConversion = FloatArithmeticConversion(instruction);
+                var (conv1, conv2) = FloatOperandConversions(instruction);
+                var isNumericOp = instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                    or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight
+                    or OpCode.And or OpCode.Or or OpCode.Xor;
 
                 // Arithmetic operands carry no type of their own, so the destination type is what the
                 // untyped slots have to be unboxed to. Comparisons are left alone: they run on references too.
                 var arithmeticType = ArithmeticOperandType(instruction, context);
 
-                LoadOperand(instruction.Operands[1], method, locals, writeLine, arithmeticType, retyper);
-                if (floatConversion is { } conv1)
-                    instructions.Add(conv1);
-                LoadOperand(instruction.Operands[2], method, locals, writeLine, arithmeticType, retyper);
-                if (floatConversion is { } conv2)
-                    instructions.Add(conv2);
+                if (isNumericOp && instruction.Operands[1] is StringLiteral)
+                {
+                    instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Invalid numeric operand: {instruction.Operands[1]}"));
+                    instructions.Add(CilOpCodes.Call, writeLine);
+                    instructions.Add(CilOpCodes.Ldc_I4_0);
+                }
+                else
+                {
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, arithmeticType, retyper);
+                    if (conv1 is { } c1)
+                        instructions.Add(c1);
+                }
+
+                if (isNumericOp && instruction.Operands[2] is StringLiteral)
+                {
+                    instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Invalid numeric operand: {instruction.Operands[2]}"));
+                    instructions.Add(CilOpCodes.Call, writeLine);
+                    instructions.Add(CilOpCodes.Ldc_I4_0);
+                }
+                else
+                {
+                    LoadOperand(instruction.Operands[2], method, locals, writeLine, arithmeticType, retyper);
+                    if (conv2 is { } c2)
+                        instructions.Add(c2);
+                }
 
                 switch (instruction.OpCode)
                 {
@@ -675,18 +688,19 @@ public static class IlGenerator
                 break;
 
             case OpCode.Not:
+            case OpCode.BitwiseNot:
             case OpCode.Negate:
                 LoadOperand(instruction.Operands[1], method, locals, writeLine, ArithmeticOperandType(instruction, context), retyper);
 
                 if (instruction.OpCode == OpCode.Negate)
                     instructions.Add(CilOpCodes.Neg);
-                else if (IsBoolean(instruction.Operands[1], context))
+                else if (instruction.OpCode == OpCode.BitwiseNot)
+                    instructions.Add(CilOpCodes.Not);
+                else
                 {
                     instructions.Add(CilOpCodes.Ldc_I4_0);
                     instructions.Add(CilOpCodes.Ceq);
                 }
-                else
-                    instructions.Add(CilOpCodes.Not);
 
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper, SourceType(instruction.Operands[1], context));
                 break;
@@ -718,32 +732,94 @@ public static class IlGenerator
 
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
 
-    // Try find the follow up CallVoid for a constructor, after a Newobj.
     private static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction newobj)
     {
         var newObject = newobj.Operands[0];
+        var blocks = context.ControlFlowGraph!.Blocks;
+        var foundNewobj = false;
 
-        // The allocation and the constructor call routinely end up in different blocks
-        var instructions = context.ControlFlowGraph!.Instructions;
-        var index = instructions.IndexOf(newobj);
-
-        if (index < 0)
-            return null;
-
-        for (var i = index + 1; i < instructions.Count; i++)
+        for (var b = 0; b < blocks.Count; b++)
         {
-            var candidate = instructions[i];
+            var instructions = blocks[b].Instructions;
+            for (var i = 0; i < instructions.Count; i++)
+            {
+                var candidate = instructions[i];
+                if (!foundNewobj)
+                {
+                    if (ReferenceEquals(candidate, newobj))
+                        foundNewobj = true;
+                    continue;
+                }
 
-            if (candidate is not { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { Name: ".ctor" }, ..] })
-                continue;
+                if (candidate is not { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { Name: ".ctor" }, ..] })
+                    continue;
 
-            var receiver = ConstructorReceiverIndex(candidate);
+                var receiver = ConstructorReceiverIndex(candidate);
 
-            if (candidate.Operands.Count > receiver && ReferenceEquals(candidate.Operands[receiver], newObject))
-                return candidate;
+                if (candidate.Operands.Count > receiver && ReferenceEquals(candidate.Operands[receiver], newObject))
+                    return candidate;
+            }
         }
 
         return null;
+    }
+
+    private static (CilOpCode? Left, CilOpCode? Right) FloatOperandConversions(Instruction instruction)
+    {
+        if (instruction.Operands.Count < 3)
+            return (null, null);
+
+        if (FloatArithmeticConversion(instruction) is { } arithmeticConversion)
+            return (arithmeticConversion, arithmeticConversion);
+
+        if (instruction.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckGreater
+            or OpCode.CheckGreaterOrEqual or OpCode.CheckLess or OpCode.CheckLessOrEqual))
+            return (null, null);
+
+        var left = instruction.Operands[1];
+        var right = instruction.Operands[2];
+        var leftFloat = FloatConversionOf(left);
+        var rightFloat = FloatConversionOf(right);
+
+        if ((leftFloat == null) == (rightFloat == null))
+            return (null, null);
+
+        return leftFloat != null
+            ? (null, IntToFloatConversion(right, leftFloat.Value))
+            : (IntToFloatConversion(left, rightFloat!.Value), null);
+    }
+
+    private static TypeAnalysisContext? OperandType(IOperand operand) => operand switch
+    {
+        LocalVariable local => local.Type,
+        FieldReference field => field.Field.FieldType,
+        ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
+        _ => null,
+    };
+
+    private static CilOpCode? FloatConversionOf(IOperand operand) => operand switch
+    {
+        FloatLiteral => CilOpCodes.Conv_R4,
+        DoubleLiteral => CilOpCodes.Conv_R8,
+        _ => OperandType(operand)?.FullName switch
+        {
+            "System.Single" => CilOpCodes.Conv_R4,
+            "System.Double" => CilOpCodes.Conv_R8,
+            _ => null,
+        }
+    };
+
+    private static CilOpCode? IntToFloatConversion(IOperand operand, CilOpCode floatConversion)
+    {
+        if (operand is Immediate or ArrayLength)
+            return floatConversion;
+
+        return OperandType(operand)?.FullName switch
+        {
+            "System.SByte" or "System.Int16" or "System.Int32" or "System.Int64" or "System.IntPtr" => floatConversion,
+            "System.Byte" or "System.UInt16" or "System.UInt32" or "System.UInt64" or "System.UIntPtr" or "System.Char" => CilOpCodes.Conv_R_Un,
+            _ => null,
+        };
     }
 
     private static CilOpCode? FloatArithmeticConversion(Instruction instruction)
@@ -1625,7 +1701,9 @@ public static class IlGenerator
             return;
         }
 
-        var parameter = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
+        var parameter = local.ParameterIndex >= 0 && local.ParameterIndex < method.Parameters.Count
+            ? method.Parameters[local.ParameterIndex]
+            : method.Parameters.FirstOrDefault(p => p.Name == local.Name);
 
         if (parameter != null)
             instructions.Add(CilOpCodes.Ldarg, parameter);
@@ -1643,7 +1721,14 @@ public static class IlGenerator
         {
             case LocalVariable local:
                 retyper?.EmitStoreBridge(local, storedType, method.DeclaringModule!, instructions);
-                instructions.Add(CilOpCodes.Stloc, locals[local]);
+
+                var storeParam = local.ParameterIndex >= 0 && local.ParameterIndex < method.Parameters.Count
+                    ? method.Parameters[local.ParameterIndex]
+                    : method.Parameters.FirstOrDefault(p => p.Name == local.Name);
+                if (storeParam != null)
+                    instructions.Add(CilOpCodes.Starg, storeParam);
+                else
+                    instructions.Add(CilOpCodes.Stloc, locals[local]);
                 break;
 
             case FieldReference field:
@@ -1692,7 +1777,19 @@ public static class IlGenerator
             case MemoryOperand memory:
                 if (IsPlainDereference(memory) && memory.Base is LocalVariable local2)
                 {
-                    // Can pointer assignments just be ignored because it's C#? (Move [local], 123)
+                    if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } storeReferent })
+                    {
+                        var byRefScratch = new CilLocalVariable(storeReferent.ToTypeSignature());
+                        method.CilMethodBody!.LocalVariables.Add(byRefScratch);
+                        instructions.Add(CilOpCodes.Stloc, byRefScratch);
+                        LoadLocal(local2, method, locals);
+                        instructions.Add(CilOpCodes.Ldloc, byRefScratch);
+                        instructions.Add(storeReferent.IsValueType
+                            ? new CilInstruction(CilOpCodes.Stobj, storeReferent.ToTypeSignature().ToTypeDefOrRef())
+                            : new CilInstruction(CilOpCodes.Stind_Ref));
+                        break;
+                    }
+
                     instructions.Add(CilOpCodes.Stloc, locals[local2]);
                     break;
                 }

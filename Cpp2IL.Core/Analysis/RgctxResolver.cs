@@ -13,16 +13,24 @@ public static class RgctxResolver
 {
     public static bool Run(MethodAnalysisContext method)
     {
-        var is32Bit = method.AppContext.Binary.is32Bit;
-        var klassOffset = is32Bit ? 0x10 : 0x20;
-        var rgctxOffset = is32Bit ? 0x60 : 0xC0;
-        var methodRgctxOffset = is32Bit ? 0x1C : 0x38; // MethodInfo::rgctx_data
-        var pointerSize = is32Bit ? 4 : 8;
+        var changed = false;
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+            changed |= Run(method, block.Instructions);
+        return changed;
+    }
+
+    internal static bool Run(MethodAnalysisContext method, List<Instruction> instructions)
+    {
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var klassOffset = Il2CppRuntimeOffsets.MethodInfoKlass(method.AppContext);
+        var rgctxOffset = Il2CppRuntimeOffsets.ClassRgctx(method.AppContext);
+        var methodRgctxOffset = Il2CppRuntimeOffsets.MethodInfoRgctx(method.AppContext);
 
         var changed = false;
 
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        for (var i = 0; i < instructions.Count; i++)
         {
+            var instruction = instructions[i];
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count < 2)
                 continue;
 
@@ -132,10 +140,15 @@ public static class RgctxResolver
         {
             switch (entry.type)
             {
-                case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CLASS or Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_TYPE:
+                case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CLASS:
                 {
                     var inflated = GenericInstantiation.Instantiate(appContext.ResolveIl2CppType(entry.Type), typeArguments, methodArguments);
                     return new RuntimeClassTypeAnalysisContext(inflated, inflated.DeclaringAssembly);
+                }
+
+                case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_TYPE:
+                {
+                    return GenericInstantiation.Instantiate(appContext.ResolveIl2CppType(entry.Type), typeArguments, methodArguments);
                 }
 
                 case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_METHOD:

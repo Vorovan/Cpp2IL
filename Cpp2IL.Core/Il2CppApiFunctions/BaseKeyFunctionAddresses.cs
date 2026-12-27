@@ -85,6 +85,7 @@ public abstract class BaseKeyFunctionAddresses
         _appContext.LibCpp2IlContext.ReflectionCache;
 
     private readonly Dictionary<string, ulong> resolvedAddressMap = [];
+    private readonly Dictionary<ulong, string> addressToNameMap = [];
     private readonly HashSet<ulong> resolvedAddressSet = [];
     private readonly Dictionary<ulong, string> namesByTrampolineTarget = [];
 
@@ -386,6 +387,7 @@ public abstract class BaseKeyFunctionAddresses
     private void InitializeResolvedAddresses()
     {
         resolvedAddressMap.Clear();
+        addressToNameMap.Clear();
         resolvedAddressSet.Clear();
 
         AddResolved(il2cpp_codegen_initialize_method);
@@ -447,6 +449,8 @@ public abstract class BaseKeyFunctionAddresses
         {
             resolvedAddressSet.Add(address);
             resolvedAddressMap[name] = address;
+            if (address != 0 && !addressToNameMap.ContainsKey(address))
+                addressToNameMap[address] = name;
         }
     }
 }

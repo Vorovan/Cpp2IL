@@ -84,46 +84,58 @@ public class ISILControlFlowGraph
         return false;
     }
 
+    public void RemoveEdge(Block from, Block to)
+    {
+        from.Successors.Remove(to);
+        DetachPredecessor(to, from);
+    }
+
+    public static void DetachPredecessor(Block successor, Block predecessor)
+    {
+        for (var i = successor.Predecessors.Count - 1; i >= 0; i--)
+        {
+            if (successor.Predecessors[i] != predecessor)
+                continue;
+
+            foreach (var phi in successor.Instructions)
+            {
+                if (phi.OpCode == OpCode.Phi && 1 + i < phi.Operands.Count)
+                    phi.RemoveOperandAt(1 + i);
+            }
+
+            successor.Predecessors.RemoveAt(i);
+        }
+    }
+
     public void RemoveUnreachableBlocks()
     {
         if (Blocks.Count == 0)
             return;
 
-        // Get blocks reachable from entry
-        var reachable = new List<Block>();
-        var visited = new List<Block> { EntryBlock };
-        reachable.Add(EntryBlock);
+        var visited = new HashSet<Block> { EntryBlock };
+        var queue = new Queue<Block>();
+        queue.Enqueue(EntryBlock);
 
-        var total = 0;
-        while (total < reachable.Count)
+        while (queue.Count > 0)
         {
-            var block = reachable[total];
-            total++;
+            var block = queue.Dequeue();
 
             foreach (var successor in block.Successors)
             {
-                if (visited.Contains(successor))
-                    continue;
-                visited.Add(successor);
-                reachable.Add(successor);
+                if (visited.Add(successor))
+                    queue.Enqueue(successor);
             }
         }
 
-        // Get unreachable blocks
-        var unreachable = Blocks.Where(block => !visited.Remove(block)).ToList();
+        var unreachable = Blocks.Where(block => !visited.Contains(block)).ToList();
 
-        // Remove those
         foreach (var block in unreachable)
         {
-            // Don't remove entry or exit
             if (block == EntryBlock || block == ExitBlock)
                 continue;
 
-            // Fully detach the block so no remaining block keeps a dangling reference to it.
-            // (A reachable block can have an unreachable predecessor; leaving that reference
-            // behind makes later passes such as dominator computation throw.)
             foreach (var successor in block.Successors)
-                successor.Predecessors.Remove(block);
+                DetachPredecessor(successor, block);
             foreach (var predecessor in block.Predecessors)
                 predecessor.Successors.Remove(block);
 
@@ -135,29 +147,53 @@ public class ISILControlFlowGraph
 
     public void RemoveNops()
     {
-        var usedAsTarget = new HashSet<Instruction>();
+        var usedAsTarget = (HashSet<Instruction>?)null;
 
-        // Get all instructions used as branch targets
-        foreach (var block in Blocks)
+        for (var b = 0; b < Blocks.Count; b++)
         {
-            foreach (var instr in block.Instructions)
+            var instructions = Blocks[b].Instructions;
+            for (var i = 0; i < instructions.Count; i++)
             {
-                foreach (var operand in instr.Operands)
+                var operands = instructions[i].Operands;
+                for (var j = 0; j < operands.Count; j++)
                 {
-                    if (operand is Instruction target)
+                    if (operands[j] is Instruction target)
+                    {
+                        usedAsTarget ??= [];
                         usedAsTarget.Add(target);
+                    }
                 }
             }
         }
 
-        // Build replacement map for NOPs that are safe to replace
-        var instructionReplacement = new Dictionary<Instruction, Instruction>();
-        foreach (var block in Blocks)
+        if (usedAsTarget == null)
         {
-            Instruction? replacement = null;
-            for (var i = block.Instructions.Count - 1; i >= 0; i--)
+            for (var b = 0; b < Blocks.Count; b++)
             {
-                var instr = block.Instructions[i];
+                var instructions = Blocks[b].Instructions;
+                var write = 0;
+                for (var read = 0; read < instructions.Count; read++)
+                {
+                    var instr = instructions[read];
+                    if (instr.OpCode != OpCode.Nop)
+                        instructions[write++] = instr;
+                }
+
+                if (write < instructions.Count)
+                    instructions.RemoveRange(write, instructions.Count - write);
+            }
+
+            return;
+        }
+
+        var instructionReplacement = new Dictionary<Instruction, Instruction>();
+        for (var b = 0; b < Blocks.Count; b++)
+        {
+            var instructions = Blocks[b].Instructions;
+            var replacement = (Instruction?)null;
+            for (var i = instructions.Count - 1; i >= 0; i--)
+            {
+                var instr = instructions[i];
                 if (instr.OpCode == OpCode.Nop)
                 {
                     if (replacement != null && !usedAsTarget.Contains(instr))
@@ -170,23 +206,37 @@ public class ISILControlFlowGraph
             }
         }
 
-        // Update operands
-        foreach (var block in Blocks)
+        if (instructionReplacement.Count > 0)
         {
-            foreach (var instr in block.Instructions)
+            for (var b = 0; b < Blocks.Count; b++)
             {
-                for (var i = 0; i < instr.Operands.Count; i++)
+                var instructions = Blocks[b].Instructions;
+                for (var i = 0; i < instructions.Count; i++)
                 {
-                    if (instr.Operands[i] is Instruction target && instructionReplacement.TryGetValue(target, out var newTarget))
-                        instr.SetOperand(i, newTarget);
+                    var instr = instructions[i];
+                    var operands = instr.Operands;
+                    for (var j = 0; j < operands.Count; j++)
+                    {
+                        if (operands[j] is Instruction target && instructionReplacement.TryGetValue(target, out var newTarget))
+                            instr.SetOperand(j, newTarget);
+                    }
                 }
             }
         }
 
-        // Remove NOPs
-        foreach (var block in Blocks)
+        for (var b = 0; b < Blocks.Count; b++)
         {
-            block.Instructions.RemoveAll(i => i.OpCode == OpCode.Nop && !usedAsTarget.Contains(i));
+            var instructions = Blocks[b].Instructions;
+            var write = 0;
+            for (var read = 0; read < instructions.Count; read++)
+            {
+                var instr = instructions[read];
+                if (instr.OpCode != OpCode.Nop || usedAsTarget.Contains(instr))
+                    instructions[write++] = instr;
+            }
+
+            if (write < instructions.Count)
+                instructions.RemoveRange(write, instructions.Count - write);
         }
     }
 
@@ -543,6 +593,13 @@ public class ISILControlFlowGraph
     {
         from.Successors.Add(to);
         to.Predecessors.Add(from);
+    }
+
+    public Block CreateBlock()
+    {
+        var block = new Block { ID = idCounter++ };
+        Blocks.Add(block);
+        return block;
     }
 
     protected void AddBlock(Block block) => Blocks.Add(block);

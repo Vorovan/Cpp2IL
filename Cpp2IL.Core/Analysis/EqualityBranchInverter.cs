@@ -15,15 +15,27 @@ public static class EqualityBranchInverter
     {
         var definitions = new Dictionary<LocalVariable, Instruction>();
         var appearances = new Dictionary<LocalVariable, int>();
+        var hasEqualityCall = false;
 
-        foreach (var instruction in cfg.Instructions)
+        foreach (var block in cfg.Blocks)
         {
-            if (instruction.Destination is LocalVariable destination)
-                definitions[destination] = instruction;
+            var instructions = block.Instructions;
+            for (var i = 0; i < instructions.Count; i++)
+            {
+                var instruction = instructions[i];
+                if (instruction.Destination is LocalVariable destination)
+                    definitions[destination] = instruction;
 
-            foreach (var local in LocalsReferencedBy(instruction))
-                appearances[local] = (appearances.TryGetValue(local, out var count) ? count : 0) + 1;
+                if (instruction.IsCall && instruction.Operands[0] is MethodAnalysisContext { Name: "op_Equality" or "op_Inequality" })
+                    hasEqualityCall = true;
+
+                instruction.ForEachAllLocal(appearances, static (local, counts) =>
+                    counts[local] = counts.TryGetValue(local, out var count) ? count + 1 : 1);
+            }
         }
+
+        if (!hasEqualityCall)
+            return;
 
         foreach (var block in cfg.Blocks)
         {
@@ -37,19 +49,18 @@ public static class EqualityBranchInverter
                 || jump.Operands[1] is not LocalVariable condition)
                 continue;
 
-            if (block.Successors.FirstOrDefault(successor => successor != taken) is not { } fallenThrough
-                || taken == cfg.ExitBlock || fallenThrough == cfg.ExitBlock)
-                continue;
-
-            if (!ShouldFlip(taken, fallenThrough, block))
-                continue;
-
-            // must be 2 appearances (definition, and this branch we're looking at), so we don't change anything which has side effects
             if (Appearances(appearances, condition) != 2
                 || !definitions.TryGetValue(condition, out var definition)
                 || !definition.IsCall
                 || definition.Operands[0] is not MethodAnalysisContext called
                 || InverseOperator(called) is not { } inverse)
+                continue;
+
+            if (block.Successors.FirstOrDefault(successor => successor != taken) is not { } fallenThrough
+                || taken == cfg.ExitBlock || fallenThrough == cfg.ExitBlock)
+                continue;
+
+            if (!ShouldFlip(taken, fallenThrough, block))
                 continue;
 
             definition.SetOperand(0, inverse);
@@ -105,57 +116,30 @@ public static class EqualityBranchInverter
             _ => null
         };
 
-        if (inverseName == null || method.DeclaringType is not { } declaringType)
+        if (inverseName == null)
+            return null;
+
+        if (method is ConcreteGenericMethodAnalysisContext concrete
+            && concrete.BaseMethodContext.DeclaringType is { } genericDeclarer)
+        {
+            var baseInverse = genericDeclarer.Methods.FirstOrDefault(candidate => candidate.Name == inverseName
+                && candidate.IsStatic == concrete.BaseMethodContext.IsStatic
+                && ReferenceEquals(candidate.ReturnType, concrete.BaseMethodContext.ReturnType)
+                && candidate.Parameters.Count == concrete.BaseMethodContext.Parameters.Count
+                && AnalysisHelpers.SameParameterTypes(candidate, concrete.BaseMethodContext));
+
+            return baseInverse == null
+                ? null
+                : new ConcreteGenericMethodAnalysisContext(baseInverse, concrete.TypeGenericParameters, concrete.MethodGenericParameters);
+        }
+
+        if (method.DeclaringType is not { } declaringType)
             return null;
 
         return declaringType.Methods.FirstOrDefault(candidate => candidate.Name == inverseName
             && candidate.IsStatic == method.IsStatic
             && ReferenceEquals(candidate.ReturnType, method.ReturnType)
             && candidate.Parameters.Count == method.Parameters.Count
-            && SameParameterTypes(candidate, method));
-    }
-
-    private static bool SameParameterTypes(MethodAnalysisContext a, MethodAnalysisContext b)
-    {
-        for (var i = 0; i < a.Parameters.Count; i++)
-        {
-            if (!ReferenceEquals(a.Parameters[i].ParameterType, b.Parameters[i].ParameterType))
-                return false;
-        }
-
-        return true;
-    }
-
-    private static IEnumerable<LocalVariable> LocalsReferencedBy(Instruction instruction)
-    {
-        foreach (var operand in instruction.Operands)
-        {
-            switch (operand)
-            {
-                case LocalVariable local:
-                    yield return local;
-                    break;
-                case MemoryOperand memory:
-                    if (memory.Base is LocalVariable memoryBase)
-                        yield return memoryBase;
-                    if (memory.Index is LocalVariable memoryIndex)
-                        yield return memoryIndex;
-                    break;
-                case FieldReference field:
-                    yield return field.Local;
-                    break;
-                case ArrayAccess array:
-                    yield return array.Array;
-                    if (array.Index is LocalVariable arrayIndex)
-                        yield return arrayIndex;
-                    break;
-                case ArrayLength length:
-                    yield return length.Array;
-                    break;
-                case AddressOf { Target: LocalVariable addressed }:
-                    yield return addressed;
-                    break;
-            }
-        }
+            && AnalysisHelpers.SameParameterTypes(candidate, method));
     }
 }

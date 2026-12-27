@@ -89,6 +89,9 @@ public enum OpCode
     /// <summary>Converts op 2 to the type described by op 3, and moves the result into op 1</summary>
     Convert,
 
+    /// <summary>Bitwise not on op 2, moves the result into op 1</summary>
+    BitwiseNot,
+
     /// <summary>Negates op 2, moves the result into op 1</summary>
     Negate,
 

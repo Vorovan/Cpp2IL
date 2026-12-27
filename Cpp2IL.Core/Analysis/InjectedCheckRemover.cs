@@ -18,7 +18,7 @@ public static class InjectedCheckRemover
 
     public static void Run(ISILControlFlowGraph cfg)
     {
-        var defOf = BuildDefMap(cfg);
+        var defOf = AnalysisHelpers.BuildDefMap(cfg);
         var removedAny = false;
 
         foreach (var block in cfg.Blocks)
@@ -79,7 +79,6 @@ public static class InjectedCheckRemover
         if (!removedAny)
             return;
 
-        // delete any throw blocks
         cfg.RemoveUnreachableBlocks();
         DeadCodeEliminator.Run(cfg);
     }
@@ -182,16 +181,5 @@ public static class InjectedCheckRemover
         }
 
         return thrown;
-    }
-
-    private static Dictionary<LocalVariable, Instruction> BuildDefMap(ISILControlFlowGraph cfg)
-    {
-        var defs = new Dictionary<LocalVariable, Instruction>();
-
-        foreach (var instruction in cfg.Instructions)
-            if (instruction.Destination is LocalVariable local)
-                defs[local] = instruction;
-
-        return defs;
     }
 }

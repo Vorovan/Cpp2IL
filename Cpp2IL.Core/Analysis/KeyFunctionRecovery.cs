@@ -7,21 +7,15 @@ using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Analysis;
 
-/// <summary>
-/// Maps calls to KeyFunctionAddresses to their underlying IL opcodes. E.g. il2cpp_codegen_object_new => newobj.
-/// Eventually will include box/unbox/throw/etc
-/// </summary>
 public static class KeyFunctionRecovery
 {
-    //All of these have the same params in the same order so we treat them as equal.
     private static readonly HashSet<string> ObjectNewFunctions =
     [
-        "il2cpp_object_new",
-        "il2cpp_vm_object_new",
-        "il2cpp_codegen_object_new",
+        nameof(BaseKeyFunctionAddresses.il2cpp_object_new),
+        nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_new),
+        nameof(BaseKeyFunctionAddresses.il2cpp_codegen_object_new),
     ];
 
-    //These all take the exception to throw as their only real argument.
     private static readonly HashSet<string> RaiseExceptionFunctions =
     [
         nameof(BaseKeyFunctionAddresses.il2cpp_raise_exception),
@@ -29,7 +23,6 @@ public static class KeyFunctionRecovery
         nameof(BaseKeyFunctionAddresses.il2cpp_codegen_raise_exception),
     ];
 
-    //Both take the class to box as and a pointer to the value.
     private static readonly HashSet<string> BoxFunctions =
     [
         nameof(BaseKeyFunctionAddresses.il2cpp_value_box),
@@ -53,10 +46,8 @@ public static class KeyFunctionRecovery
                 RewriteBox(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_is_inst))
                 RewriteIsInst(instruction);
-            else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_reflection_get_type_object))
+            else if (keyFunction is nameof(BaseKeyFunctionAddresses.il2cpp_vm_reflection_get_type_object) or nameof(BaseKeyFunctionAddresses.il2cpp_type_get_object))
                 RewriteTypeObject(instruction);
-            else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
-                RewriteInternalCallResolve(instruction, method);
         }
     }
 
@@ -83,9 +74,10 @@ public static class KeyFunctionRecovery
     private static void RewriteBox(Instruction instruction)
     {
         // function name, result, class, address of value.
-        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, TypeAnalysisContext boxedType, var value, ..])
+        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, TypeAnalysisContext rawType, var value, ..])
             return;
 
+        var boxedType = rawType is RuntimeClassTypeAnalysisContext rc ? rc.RepresentedType : rawType;
         instruction.OpCode = OpCode.Box;
         instruction.SetOperands(result, boxedType, value);
     }
@@ -102,50 +94,12 @@ public static class KeyFunctionRecovery
 
     private static void RewriteTypeObject(Instruction instruction)
     {
-        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, TypeAnalysisContext type, ..])
+        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, TypeAnalysisContext rawType, ..])
             return;
 
+        var type = rawType is RuntimeClassTypeAnalysisContext rc ? rc.RepresentedType : rawType;
         instruction.OpCode = OpCode.Move;
         instruction.SetOperands(result, type);
-    }
-
-    private static void RewriteInternalCallResolve(Instruction instruction, MethodAnalysisContext method)
-    {
-        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, Immediate nameAddress, ..])
-            return;
-
-        if (ThrowHelperRecovery.ReadCStringAtVirtualAddress(method.AppContext, nameAddress.UnsignedValue, 256) is not { } name)
-            return;
-
-        if (ResolveInternalCallName(method.AppContext, name) is not { DeclaringType.DeclaringAssembly: { } assembly } resolved)
-            return;
-
-        var pointer = new RuntimeMethodInfoAnalysisContext(resolved, assembly);
-
-        instruction.OpCode = OpCode.Move;
-        instruction.SetOperands(result, pointer);
-
-        RewriteCachedPointerLoads(method, result, pointer);
-    }
-
-    private static void RewriteCachedPointerLoads(MethodAnalysisContext method, IOperand result, RuntimeMethodInfoAnalysisContext pointer)
-    {
-        var cache = method.ControlFlowGraph!.Instructions
-            .Where(i => i is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsConstant: true }, _] })
-            .Where(i => ReferenceEquals(i.Operands[1], result))
-            .Select(i => ((MemoryOperand)i.Operands[0]).Addend)
-            .Distinct()
-            .ToList();
-
-        if (cache.Count != 1)
-            return;
-
-        foreach (var instruction in method.ControlFlowGraph.Instructions)
-        {
-            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable destination, MemoryOperand { IsConstant: true } load] }
-                && load.Addend == cache[0])
-                instruction.SetOperands(destination, pointer);
-        }
     }
 
     internal static MethodAnalysisContext? ResolveInternalCallName(ApplicationAnalysisContext appContext, string name)
@@ -185,7 +139,7 @@ public static class KeyFunctionRecovery
             return;
 
         var result = instruction.Operands[1];
-        var klass = instruction.Operands[2];
+        var klass = instruction.Operands[2] is RuntimeClassTypeAnalysisContext rc ? rc.RepresentedType : instruction.Operands[2];
 
         instruction.OpCode = OpCode.Newobj;
         instruction.SetOperands(result, klass);

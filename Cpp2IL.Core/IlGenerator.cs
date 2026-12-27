@@ -9,6 +9,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using LibCpp2IL;
@@ -239,6 +240,18 @@ public static class IlGenerator
             MaxStackFixer.Fix(body);
     }
 
+    // nothing but a return
+    private static bool IsEmptyFunction(ApplicationAnalysisContext? appContext, ulong address)
+    {
+        if (appContext?.InstructionSet is not X86InstructionSet
+            || !appContext.Binary.TryMapVirtualAddressToRaw(address, out var raw) || raw <= 0)
+            return false;
+
+        var content = appContext.Binary.GetRawBinaryContent();
+        // ret, or ret 0 as MSVC writes it for these
+        return raw + 2 < content.Length && (content[(int)raw] == 0xC3 || (content[(int)raw] == 0xC2 && content[(int)raw + 1] == 0 && content[(int)raw + 2] == 0));
+    }
+
     // Limit so we don't run into the 16mb limit (see AsmResolver issue #775)
     private static string Diagnostic(string message) 
         => message.Length <= 250 ? message : message[..250] + "…";
@@ -432,6 +445,15 @@ public static class IlGenerator
                 {
                     if (instruction.Operands[0] is Immediate targetAddress)
                     {
+                        // The linker folds all the empty methods into one, so which was meant cannot be told, but calling
+                        // it does nothing either way
+                        if (IsEmptyFunction(retyper?.AppContext, targetAddress.UnsignedValue))
+                        {
+                            // every instruction has to leave something behind for jumps to it to land on
+                            instructions.Add(CilOpCodes.Nop);
+                            break;
+                        }
+
                         // A target that is a known method pointer still tells the reader what is called, even
                         // when no analysed body sits at that exact address. The lookup is nullable: an address
                         // that is not a method pointer at all has no list, and an extension method on it throws.

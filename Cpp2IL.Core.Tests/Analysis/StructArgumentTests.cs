@@ -20,7 +20,7 @@ namespace Cpp2IL.Core.Tests.Analysis;
 /// </summary>
 public class StructArgumentTests
 {
-    private const ulong PassAt = 0x190000000, CtorAt = 0x190001000, UseAt = 0x190002000, MakeAt = 0x190003000, UseDaylightAt = 0x190004000, SharedAt = 0x190005000, CallSharedAt = 0x190006000;
+    private const ulong PassAt = 0x190000000, CtorAt = 0x190001000, UseAt = 0x190002000, MakeAt = 0x190003000, UseDaylightAt = 0x190004000, SharedAt = 0x190005000, CallSharedAt = 0x190006000, CallEmptyAt = 0x190007000;
 
     private AsmResolver.DotNet.TypeDefinition _recoveredPanel = null!;
 
@@ -61,6 +61,13 @@ public class StructArgumentTests
             gui.InjectMethodContext("Lesser", int32, MethodAttributes.Public | MethodAttributes.Static, int32, int32)
         ];
         panel.Methods.Add(new BytesMethod(panel, "CallShared", CallSharedAt, AssembleCallShared(), int32, int32, int32));
+
+        // the empty function has to be among the bytes of the game, so one is looked up there
+        var content = app.Binary.GetRawBinaryContent().ToArray();
+        byte[] emptyFunction = [0xC2, 0x00, 0x00, 0xCC, 0xCC];
+        var at = Enumerable.Range(0, content.Length - emptyFunction.Length).First(i => content[i] == 0xC2 && Enumerable.Range(1, emptyFunction.Length - 1).All(j => content[i + j] == emptyFunction[j]));
+        var emptyAt = app.Binary.MapRawAddressToVirtual((uint)at);
+        panel.Methods.Add(new BytesMethod(panel, "CallEmpty", CallEmptyAt, AssembleCallEmpty(emptyAt), sys.SystemVoidType));
 
         var assemblies = new AsmResolverDllOutputFormatIlRecovery().BuildAssemblies(app);
 
@@ -122,6 +129,36 @@ public class StructArgumentTests
 
         var stream = new MemoryStream();
         a.Assemble(new StreamCodeWriter(stream), CallSharedAt);
+        return stream.ToArray();
+    }
+
+    [Test]
+    public void ACallOfAnEmptyFunctionIsNothing()
+    {
+        var body = _recoveredPanel.Methods.First(m => m.Name == "CallEmpty").CilMethodBody!;
+
+        Assert.That(body.Instructions.Any(i => i.OpCode.Code is CilCode.Call or CilCode.Ldstr), Is.False);
+        Assert.That(body.Instructions.Last().OpCode.Code, Is.EqualTo(CilCode.Ret));
+    }
+
+    // the call is jumped to, so what stands for it has to be there to land on
+    private static byte[] AssembleCallEmpty(ulong emptyAt)
+    {
+        var a = new Assembler(64);
+        var done = a.CreateLabel();
+        var call = a.CreateLabel();
+        a.sub(rsp, 0x28);
+        a.test(ecx, ecx);
+        a.jne(call);
+        a.jmp(done);
+        a.Label(ref call);
+        a.call(emptyAt);
+        a.Label(ref done);
+        a.add(rsp, 0x28);
+        a.ret();
+
+        var stream = new MemoryStream();
+        a.Assemble(new StreamCodeWriter(stream), CallEmptyAt);
         return stream.ToArray();
     }
 

@@ -64,10 +64,17 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
         // which bytes a SIMD unpack spreads into which lanes, worked out ahead so the lifting can keep them apart
         var unpacks = X86UnpackLanes.Analyze(body);
+        var nanGuards = FindNanGuards(body);
 
         foreach (var instruction in body)
         {
-            if (unpacks.TryGetValue(instruction.IP, out var step))
+            // still an instruction as far as the jumps to it are concerned
+            if (nanGuards.Contains(instruction.IP))
+            {
+                addresses.Add(instruction.IP);
+                instructions.Add(new ISIL.Instruction(instructions.Count, ISIL.OpCode.Nop));
+            }
+            else if (unpacks.TryGetValue(instruction.IP, out var step))
                 ConvertUnpackStep(instruction, step, instructions, addresses, context, zeroedRegisters);
             else
                 ConvertInstructionStatement(instruction, instructions, addresses, context, zeroedRegisters);
@@ -1375,6 +1382,39 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
         //Only addend
         return new ISIL.MemoryOperand(addend: (long)instruction.MemoryDisplacement64);
+    }
+
+    /// <summary>
+    /// The parity jumps that only keep a NaN out of the equality test after them. Comparing floats for equality takes two
+    /// branches, because an unordered result sets the zero flag as well: <c>ucomiss a, b / jp F / jne F</c> is "a != b" to F,
+    /// and <c>ucomiss a, b / jp L / je T / L:</c> is "a == b" to T. The comparison the branch is turned into already leaves
+    /// a NaN where the language puts it (equal to nothing, not equal to everything), so the jump that says it again is not
+    /// part of the code the game had, and reporting it as an instruction that is not implemented is noise. Any other parity
+    /// jump, such as the test for a NaN on its own, is left to be reported.
+    /// </summary>
+    private static HashSet<ulong> FindNanGuards(List<Instruction> body)
+    {
+        var guards = new HashSet<ulong>();
+
+        for (var i = 1; i < body.Count - 1; i++)
+        {
+            var jump = body[i];
+
+            if (jump.Mnemonic != Mnemonic.Jp || jump.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16)
+                || body[i - 1].Mnemonic is not (Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd))
+                continue;
+
+            var branch = body[i + 1];
+
+            if (branch.Op0Kind is not (OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16))
+                continue;
+
+            if (branch.Mnemonic == Mnemonic.Jne && jump.NearBranchTarget == branch.NearBranchTarget
+                || branch.Mnemonic == Mnemonic.Je && jump.NearBranchTarget == branch.NextIP)
+                guards.Add(jump.IP);
+        }
+
+        return guards;
     }
 
     /// <summary>

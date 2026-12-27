@@ -40,8 +40,12 @@ public static class ArrayRecovery
 
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
-                if (instruction.Operands[i] is not MemoryOperand memory
-                    || memory.Base is not LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array)
+                if (instruction.Operands[i] is not MemoryOperand memory || ArrayAsBase(memory, pointerSize) is not { } asBase)
+                    continue;
+
+                memory = asBase;
+
+                if (memory.Base is not LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array)
                     continue;
 
                 if (memory.Index == null && memory.Scale == 0 && memory.Addend == LengthOffset(pointerSize))
@@ -77,6 +81,23 @@ public static class ArrayRecovery
                     instruction.SetOperand(i, fieldAccess);
             }
         }
+    }
+
+    // With elements of a single byte, the index and the array are both just registers that are added up, and which of the two the
+    // instruction has as its base is up to the compiler: movzx eax, byte ptr [rdx+rcx+20h] reads element rdx of the array in rcx.
+    private static MemoryOperand? ArrayAsBase(MemoryOperand memory, int pointerSize)
+    {
+        if (memory.Base is LocalVariable { Type: SzArrayTypeAnalysisContext })
+            return memory;
+
+        if (memory is not { Scale: 1, Base: LocalVariable index, Index: LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array }
+            || ElementSize(arrayType.ElementType, pointerSize) != 1)
+            return null;
+
+        var swapped = memory;
+        swapped.Base = array;
+        swapped.Index = index;
+        return swapped;
     }
 
     // Group initializers after an array allocation together so ILSpy decompiles them better

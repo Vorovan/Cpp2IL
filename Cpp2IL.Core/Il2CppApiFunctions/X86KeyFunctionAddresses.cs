@@ -21,6 +21,17 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
         ("System", "BadImageFormatException", "get_Message"),
     ];
 
+    // Corlib methods which test an object against an interface, with the as operator or with a cast, and so call IsInst with
+    // the object and the class of the interface. Several of them, because agreement between them rules out a false match.
+    private static readonly (string Namespace, string Type, string Method)[] TypeTestAnchors =
+    [
+        ("System.Collections", "Comparer", "Compare"), // a as IComparable
+        ("System", "Convert", "ChangeType"), // value as IConvertible
+        ("System", "Convert", "ToInt32"), // ((IConvertible)value).ToInt32(provider)
+        ("System", "Convert", "ToString"),
+        ("System", "Convert", "GetTypeCode"),
+    ];
+
     private InstructionList? _cachedDisassembledBytes;
 
     private InstructionList DisassembleTextSection()
@@ -91,7 +102,47 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
 
     protected override ulong GetObjectIsInstFromSystemType()
     {
-        Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
+        // Type.IsInstanceOfType used to be an icall that ends in a call to IsInst, but it has been managed code for a long time now
+        // (it asks IsAssignableFrom about the object's type), and the last call it makes is Object.GetType. What the compiled code
+        // of the game does is a better guide: wherever an object is tested against an interface the class is handed to IsInst.
+        Logger.Verbose("\tLooking for il2cpp::vm::Object::IsInst via the corlib methods which cast to an interface...");
+
+        var votes = new Dictionary<ulong, int>();
+
+        foreach (var (@namespace, typeName, methodName) in TypeTestAnchors)
+        {
+            var methods = ReflectionCache.GetType(typeName, @namespace)?.Methods?.Where(m => m.Name == methodName && m.MethodPointer != 0);
+
+            if (methods == null)
+                continue;
+
+            foreach (var method in methods)
+            {
+                var body = X86Utils.GetMethodBodyAtVirtAddressNew(method.MethodPointer, false, _appContext);
+
+                foreach (var target in FindTypeTestCalls(body).Select(call => ResolveTrampoline(call)).Distinct())
+                    votes[target] = (votes.TryGetValue(target, out var count) ? count : 0) + 1;
+            }
+        }
+
+        foreach (var vote in votes.OrderByDescending(v => v.Value))
+        {
+            if (vote.Value < 2)
+                break;
+
+            if (!LooksLikeIsInst(vote.Key))
+                continue;
+
+            Logger.VerboseNewline($"Found at 0x{vote.Key:X} (called by {vote.Value} of the checked methods)");
+            return vote.Key;
+        }
+
+        Logger.VerboseNewline("Not found. Trying System.Type::IsInstanceOfType...");
+        return GetObjectIsInstFromIsInstanceOfTypeIcall();
+    }
+
+    private ulong GetObjectIsInstFromIsInstanceOfTypeIcall()
+    {
         var typeIsInstanceOfType = ReflectionCache.GetType("Type", "System")?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
         if (typeIsInstanceOfType == null)
         {
@@ -115,8 +166,69 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
             return 0;
         }
 
+        if (!LooksLikeIsInst(ResolveTrampoline(lastCall.NearBranchTarget)))
+        {
+            Logger.VerboseNewline($"The last call, to 0x{lastCall.NearBranchTarget:X}, is not IsInst. Aborting.");
+            return 0;
+        }
+
         Logger.VerboseNewline($"Success. IsInst found at 0x{lastCall.NearBranchTarget:X}");
         return lastCall.NearBranchTarget;
+    }
+
+    /// <summary>
+    /// The targets of the calls in <paramref name="body"/> whose result is tested for null straight after, which is what is done
+    /// with the answer of a cast or an as operator.
+    /// </summary>
+    private static IEnumerable<ulong> FindTypeTestCalls(InstructionList body)
+    {
+        for (var i = 0; i < body.Count; i++)
+        {
+            var call = body[i];
+
+            if (call.Mnemonic != Mnemonic.Call || call.Op0Kind != OpKind.NearBranch64)
+                continue;
+
+            // call, then test rax, rax; a reload of the class for the next test may come between them
+            for (var j = i + 1; j < body.Count && j <= i + 3; j++)
+            {
+                var next = body[j];
+
+                if (next.FlowControl != FlowControl.Next)
+                    break;
+
+                if (next.Mnemonic == Mnemonic.Test && next.Op0Kind == OpKind.Register && next.Op1Kind == OpKind.Register
+                    && next.Op0Register == next.Op1Register && next.Op0Register is Register.RAX or Register.EAX)
+                {
+                    yield return call.NearBranchTarget;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// IsInst(obj, klass) answers null for a null object without further ado, and otherwise reads the class out of the object.
+    /// The functions that only look like it at a glance (Object.GetType, which also loads from the first argument) don't test.
+    /// </summary>
+    private bool LooksLikeIsInst(ulong address)
+    {
+        var body = X86Utils.GetMethodBodyAtVirtAddressNew(address, true, _appContext);
+        var tested = false;
+
+        foreach (var instruction in body)
+        {
+            if (instruction.FlowControl is FlowControl.Call or FlowControl.Return or FlowControl.IndirectCall)
+                return false;
+
+            if (instruction.Mnemonic == Mnemonic.Test && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
+                tested = true;
+            else if (tested && instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Memory
+                     && instruction.MemoryDisplacement64 == 0 && instruction.MemoryIndex == Register.None && instruction.MemoryBase != Register.None && instruction.MemoryBase != Register.RSP)
+                return true;
+        }
+
+        return false;
     }
 
     public override ulong ResolveTrampoline(ulong address) => X86InstructionSet.ResolveThunkTarget(_appContext, address) ?? address;

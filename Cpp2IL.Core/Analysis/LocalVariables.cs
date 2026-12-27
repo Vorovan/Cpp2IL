@@ -248,6 +248,7 @@ public static class LocalVariables
         PropagateFromParameters(method);
         SeedRuntimeClassTypes(method);
         SeedNewobjResults(method);
+        SeedTypeTestResults(method);
         SeedMethodInfoTypes(method);
         SeedComparisonResults(method);
         SeedFloatLiterals(method);
@@ -312,7 +313,26 @@ public static class LocalVariables
         }
     }
 
-    private static TypeAnalysisContext? InstantiatedType(IOperand classOperand) =>
+    // The result of a type test is the object tested as the type it was tested for, or null. That holds for a class or an
+    // interface; for a value type it is the box, which the analysis has no type for, so that is left to say nothing.
+    private static void SeedTypeTestResults(MethodAnalysisContext method)
+    {
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.OpCode is not (OpCode.Isinst or OpCode.Castclass) || instruction.Operands.Count < 3)
+                continue;
+
+            if (instruction.Operands[0] is not LocalVariable destination)
+                continue;
+
+            var type = InstantiatedType(instruction.Operands[1]);
+
+            if (type is { IsValueType: false } and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext))
+                destination.Type = type;
+        }
+    }
+
+    internal static TypeAnalysisContext? InstantiatedType(IOperand classOperand) =>
         classOperand switch
         {
             LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var t } } => t,

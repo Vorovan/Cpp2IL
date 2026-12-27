@@ -121,6 +121,8 @@ public class Instruction : IOperand
             case OpCode.Part:
             case OpCode.Newobj:
             case OpCode.Box:
+            case OpCode.Isinst:
+            case OpCode.Castclass:
                 if (newDestination != null)
                     SetOperand(0, newDestination);
                 return IsConstantValue(_operands[0]) ? null : _operands[0];
@@ -164,6 +166,9 @@ public class Instruction : IOperand
                 => [_operands[1]],
 
             OpCode.Box => [_operands[2]],
+
+            // the class can be a value held in a local, such as one read out of the generic context
+            OpCode.Isinst or OpCode.Castclass => [_operands[1], _operands[2]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply
                 or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight

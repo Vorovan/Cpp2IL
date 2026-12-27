@@ -392,6 +392,23 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper);
                 break;
 
+            case OpCode.Isinst:
+            case OpCode.Castclass:
+                // result, class, object
+                if (instruction.Operands is [_, var castClass, var castObject])
+                {
+                    LoadOperand(castObject, method, locals, writeLine, retyper?.SystemTypes.SystemObjectType, retyper);
+
+                    // Without the class there is no cast to write, and the object is what is left
+                    if (CastTargetOf(castClass) is { } castTarget && TryGetTypeToken(castTarget) is { } castToken)
+                        instructions.Add(instruction.OpCode == OpCode.Isinst ? CilOpCodes.Isinst : CilOpCodes.Castclass, castToken);
+                }
+                else
+                    instructions.Add(CilOpCodes.Ldnull);
+
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine, retyper);
+                break;
+
             case OpCode.Throw:
                 if (instruction.Operands is [TypeAnalysisContext exceptionType]
                     && exceptionType.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0) is { } exceptionCtor)
@@ -735,6 +752,29 @@ public static class IlGenerator
         && (ReferenceEquals(held, parameterType) || held.FullName == parameterType.FullName)
             ? passed
             : argument;
+
+    /// <summary>
+    /// The type a cast is to, from the class operand of an Isinst or Castclass: either the type itself or the runtime class
+    /// that stands for it. Null where it is a class that was not worked out, such as one read out of the generic context.
+    /// </summary>
+    private static TypeAnalysisContext? CastTargetOf(IOperand classOperand)
+    {
+        var type = LocalVariables.InstantiatedType(classOperand);
+
+        return type is RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext ? null : type;
+    }
+
+    private static ITypeDefOrRef? TryGetTypeToken(TypeAnalysisContext type)
+    {
+        try
+        {
+            return type.ToTypeSignature().ToTypeDefOrRef();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
 
     private static void LoadOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,

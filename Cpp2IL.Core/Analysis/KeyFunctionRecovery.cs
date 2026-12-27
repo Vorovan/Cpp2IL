@@ -51,6 +51,8 @@ public static class KeyFunctionRecovery
                 RewriteRaiseException(instruction);
             else if (BoxFunctions.Contains(keyFunction))
                 RewriteBox(instruction);
+            else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_is_inst))
+                RewriteIsInst(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_reflection_get_type_object))
                 RewriteTypeObject(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
@@ -86,6 +88,16 @@ public static class KeyFunctionRecovery
 
         instruction.OpCode = OpCode.Box;
         instruction.SetOperands(result, boxedType, value);
+    }
+
+    private static void RewriteIsInst(Instruction instruction)
+    {
+        // function name, result, object, class
+        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, var obj, var klass, ..])
+            return;
+
+        instruction.OpCode = OpCode.Isinst;
+        instruction.SetOperands(result, klass, obj);
     }
 
     private static void RewriteTypeObject(Instruction instruction)

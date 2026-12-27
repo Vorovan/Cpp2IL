@@ -240,6 +240,17 @@ public class ISILControlFlowGraph
 
         foreach (var block in toRemove)
             Blocks.Remove(block);
+
+        // A branch whose two ways have come to lead to the same block, because what was between them is gone, is no branch
+        foreach (var block in Blocks)
+        {
+            if (block.Instructions.Count > 0 && block.Instructions[^1] is { OpCode: OpCode.ConditionalJump } branch && block.Successors.Count == 1)
+            {
+                branch.OpCode = OpCode.Jump;
+                branch.SetOperands(block.Successors[0]);
+                block.CalculateBlockType();
+            }
+        }
     }
 
     private bool HasJumpOperandTo(Block block) =>

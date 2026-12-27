@@ -126,6 +126,17 @@ public enum OpCode
     Box,
 
     /// <summary>
+    /// Moves the object in op 3 into op 1 if it is an instance of the type described by op 2, and null if it is not.
+    /// </summary>
+    Isinst,
+
+    /// <summary>
+    /// Moves the object in op 3 into op 1 if it is null or an instance of the type described by op 2. Throws an
+    /// InvalidCastException if it is an instance of anything else.
+    /// </summary>
+    Castclass,
+
+    /// <summary>
     /// Throws a new instance of the exception type described by op 1.
     /// </summary>
     Throw,

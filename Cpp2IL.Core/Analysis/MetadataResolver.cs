@@ -219,7 +219,7 @@ public static class MetadataResolver
             {
                 HandleKeyFunction(method.AppContext, callInstruction, target, keyFunctionAddresses);
 
-                if (target == keyFunctionAddresses.il2cpp_codegen_initialize_runtime_metadata_inline
+                if (keyFunctionAddresses.IsCallTo(target, keyFunctionAddresses.il2cpp_codegen_initialize_runtime_metadata_inline)
                     && callInstruction is { OpCode: OpCode.Call, Operands: [_, var initResult, var handle, ..] })
                 {
                     callInstruction.OpCode = OpCode.Move;
@@ -689,7 +689,7 @@ public static class MetadataResolver
     private static void HandleKeyFunction(ApplicationAnalysisContext appContext, Instruction instruction, ulong target, BaseKeyFunctionAddresses kFA)
     {
         var method = "";
-        if (target == kFA.il2cpp_codegen_initialize_method || target == kFA.il2cpp_codegen_initialize_runtime_metadata)
+        if (kFA.IsCallTo(target, kFA.il2cpp_codegen_initialize_method) || kFA.IsCallTo(target, kFA.il2cpp_codegen_initialize_runtime_metadata))
         {
             if (appContext.MetadataVersion < 27)
             {
@@ -702,9 +702,7 @@ public static class MetadataResolver
         }
         else
         {
-            var pairs = kFA.Pairs.ToList();
-            var key = pairs.FirstOrDefault(pair => pair.Value == target).Key;
-            if (key == null)
+            if (!kFA.TryGetKeyFunctionName(target, out var key))
                 return;
             method = key;
         }

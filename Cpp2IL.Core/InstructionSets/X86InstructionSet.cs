@@ -781,8 +781,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     // This will need to be rewritten if we ever stumble upon an unmanaged method that accepts more than 4 parameters.
                     // These can be converted to dedicated ISIL instructions for specific API functions at a later stage. (by a post-processing step)
 
-                    var call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), new ISIL.Register(null, "rax") /* return value */);
-                    call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, target));
+                    // It is the function behind a trampoline that is being called, and the one that the runtime helpers
+                    // (the type checks, the barriers, the raisers) are found by
+                    var call = Add(instruction.IP, ISIL.OpCode.Call, Imm(callTarget), new ISIL.Register(null, "rax") /* return value */);
+                    call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, callTarget));
                 }
 
                 if (callNoReturn)
@@ -1453,7 +1455,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
     /// Follows a direct jump chain (E9 rel32 / EB rel8) to the entry a trampoline really calls. Returns null
     /// when the address is not a trampoline at all, so an ordinary unmanaged call is left untouched.
     /// </summary>
-    private static ulong? ResolveThunkTarget(ApplicationAnalysisContext context, ulong address)
+    internal static ulong? ResolveThunkTarget(ApplicationAnalysisContext context, ulong address)
     {
         var binary = context.Binary;
 

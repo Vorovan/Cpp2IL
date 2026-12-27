@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.Logging;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -116,6 +117,34 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
 
         Logger.VerboseNewline($"Success. IsInst found at 0x{lastCall.NearBranchTarget:X}");
         return lastCall.NearBranchTarget;
+    }
+
+    public override ulong ResolveTrampoline(ulong address) => X86InstructionSet.ResolveThunkTarget(_appContext, address) ?? address;
+
+    protected override ulong FindInlineMetadataInitializer(ulong initializer)
+    {
+        // The initializer that follows its work with a memory barrier is a function that calls the work and has nothing else to do:
+        //   sub rsp, 28h / call work / lock or [rsp], 0 / add rsp, 28h / ret
+        // and the variant that hands the value back is then a trampoline to that work.
+        var body = X86Utils.GetMethodBodyAtVirtAddressNew(initializer, true, _appContext);
+
+        for (var i = 0; i + 1 < body.Count; i++)
+        {
+            if (body[i].Mnemonic != Mnemonic.Call || body[i].Op0Kind != OpKind.NearBranch64)
+                continue;
+
+            if (body[i + 1].Mnemonic != Mnemonic.Or || body[i + 1].Op0Kind != OpKind.Memory)
+                return 0;
+
+            var work = body[i].NearBranchTarget;
+
+            return FindAllThunkFunctions(work, 0, initializer)
+                .Select(thunk => (thunk, count: GetCallerCount(thunk)))
+                .OrderByDescending(pair => pair.count)
+                .FirstOrDefault().thunk;
+        }
+
+        return 0;
     }
 
     protected override ulong GetWriteBarrier()

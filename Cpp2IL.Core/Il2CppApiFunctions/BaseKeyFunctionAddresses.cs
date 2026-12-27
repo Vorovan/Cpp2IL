@@ -56,6 +56,29 @@ public abstract class BaseKeyFunctionAddresses
 
     public IEnumerable<KeyValuePair<string, ulong>> Pairs => resolvedAddressMap;
 
+    /// <summary>
+    /// The name of the key function at the address. That is either the address it was found at, or the one a trampoline
+    /// at that address leads to: the code that calls through a chain of jumps is recognised as calling the function itself.
+    /// </summary>
+    public bool TryGetKeyFunctionName(ulong address, [NotNullWhen(true)] out string? name)
+    {
+        name = null;
+
+        if (address == 0)
+            return false;
+
+        foreach (var pair in resolvedAddressMap)
+        {
+            if (pair.Value != address)
+                continue;
+
+            name = pair.Key;
+            return true;
+        }
+
+        return namesByTrampolineTarget.TryGetValue(address, out name);
+    }
+
     protected ApplicationAnalysisContext _appContext = null!; //Always initialized before used
 
     protected LibCpp2IlReflectionCache ReflectionCache =>
@@ -63,6 +86,7 @@ public abstract class BaseKeyFunctionAddresses
 
     private readonly Dictionary<string, ulong> resolvedAddressMap = [];
     private readonly HashSet<ulong> resolvedAddressSet = [];
+    private readonly Dictionary<ulong, string> namesByTrampolineTarget = [];
 
     public bool IsKeyFunctionAddress(ulong address)
     {
@@ -262,6 +286,9 @@ public abstract class BaseKeyFunctionAddresses
         {
             Logger.Verbose("\tLooking for il2cpp_codegen_initialize_runtime_metadata_inline as a thunk of the metadata init...");
             il2cpp_codegen_initialize_runtime_metadata_inline = FindAllThunkFunctions(il2cpp_codegen_initialize_runtime_metadata).FirstOrDefault();
+
+            if (il2cpp_codegen_initialize_runtime_metadata_inline == 0)
+                il2cpp_codegen_initialize_runtime_metadata_inline = FindInlineMetadataInitializer(il2cpp_codegen_initialize_runtime_metadata);
             Logger.VerboseNewline($"Found at 0x{il2cpp_codegen_initialize_runtime_metadata_inline:X}");
         }
 
@@ -305,6 +332,25 @@ public abstract class BaseKeyFunctionAddresses
     }
 
     protected abstract ulong GetObjectIsInstFromSystemType();
+
+    /// <summary>
+    /// Where a call to the address ends up, if the code there only jumps on to another function, as the thunks the compiler
+    /// leaves in front of the runtime's functions do. The address itself where it is not a trampoline, or where the instruction
+    /// set can't tell.
+    /// </summary>
+    public virtual ulong ResolveTrampoline(ulong address) => address;
+
+    /// <summary>
+    /// Whether a call to <paramref name="target"/> is a call to the key function that was found at <paramref name="keyFunction"/>,
+    /// which is so if that is the very address, or if the code there is a trampoline to it.
+    /// </summary>
+    public bool IsCallTo(ulong target, ulong keyFunction) => keyFunction != 0 && (target == keyFunction || ResolveTrampoline(keyFunction) == target);
+
+    /// <summary>
+    /// A function that does what <see cref="il2cpp_codegen_initialize_runtime_metadata"/> does but hands the resolved value
+    /// back, when that is not simply a thunk of it. Zero where there is none to be found.
+    /// </summary>
+    protected virtual ulong FindInlineMetadataInitializer(ulong initializer) => 0;
 
     /// <summary>
     /// Locates Il2CppCodeGenWriteBarrier, the GC write barrier emitted after every reference store into a
@@ -381,6 +427,21 @@ public abstract class BaseKeyFunctionAddresses
         AddResolved(il2cpp_codegen_write_barrier);
 
         AddResolved(AddrPInvokeLookup);
+
+        // The functions are found at the address managed code calls them by, which is often a trampoline. The same function
+        // is just as much the one called through any other path that ends at it.
+        namesByTrampolineTarget.Clear();
+
+        foreach (var (name, address) in resolvedAddressMap.ToList())
+        {
+            if (address == 0)
+                continue;
+
+            var target = ResolveTrampoline(address);
+
+            if (target != 0 && target != address && resolvedAddressSet.Add(target))
+                namesByTrampolineTarget[target] = name;
+        }
 
         void AddResolved(ulong address, [CallerArgumentExpression(nameof(address))] string name = "")
         {

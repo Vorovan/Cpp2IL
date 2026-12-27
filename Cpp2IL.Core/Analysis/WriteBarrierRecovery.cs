@@ -132,7 +132,9 @@ public static class WriteBarrierRecovery
 
     private static ulong FindBarrierFlagAddress(ApplicationAnalysisContext appContext)
     {
-        var barrier = appContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
+        var keyFunctions = appContext.GetOrCreateKeyFunctionAddresses();
+        // the address the code calls it by is often a trampoline, and the flag is read by the function behind it
+        var barrier = keyFunctions.ResolveTrampoline(keyFunctions.il2cpp_codegen_write_barrier);
 
         if (barrier == 0 || appContext.InstructionSet is not X86InstructionSet)
             return 0;

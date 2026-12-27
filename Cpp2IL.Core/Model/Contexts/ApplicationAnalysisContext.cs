@@ -86,6 +86,11 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
     public readonly ConcurrentDictionary<ulong, string?> ThrowHelperNamesByAddress = new();
 
     /// <summary>
+    /// For each address where no throw helper's exception name has been found, how many functions deep the search went.
+    /// </summary>
+    public readonly ConcurrentDictionary<ulong, int> ThrowHelperSearchDepthByAddress = new();
+
+    /// <summary>
     /// Dict of address to "is this method analogue to il2cpp::vm::Exception::Raise"
     /// </summary>
     public readonly ConcurrentDictionary<ulong, bool> ExceptionRaisersByAddress = new();

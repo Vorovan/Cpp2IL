@@ -209,8 +209,83 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var dataReferences = new List<ulong>();
         var callTargets = new List<ulong>();
 
+        // only the start of the function is looked at, so a jump has to leave the whole function (up to the next one that is
+        // known) to be the last call it makes, and not just leave the part that was read
+        var functionStart = address;
+        var functionEnd = context.GetAddressOfNextFunctionStart(address);
+
+        if (functionEnd == 0)
+            functionEnd = body.Count > 0 ? body[body.Count - 1].NextIP : address;
+
         foreach (var insn in body)
         {
+            if (insn.Mnemonic == Mnemonic.Lea && insn.IsIPRelativeMemoryOperand)
+                dataReferences.Add(insn.IPRelativeMemoryAddress);
+            else if (insn.Mnemonic == Mnemonic.Call && insn.Op0Kind == OpKind.NearBranch64)
+                callTargets.Add(insn.NearBranchTarget);
+            else if (insn.Mnemonic == Mnemonic.Jmp && insn.Op0Kind == OpKind.NearBranch64 && (insn.NearBranchTarget < functionStart || insn.NearBranchTarget >= functionEnd))
+                callTargets.Add(insn.NearBranchTarget); // a call that is the last thing the function does
+        }
+
+        return (dataReferences, callTargets);
+    }
+
+    // how much of a function is read for what it does before its first branch; the helpers that matter are short, but one that
+    // builds its message in a stack buffer first can take a couple of hundred bytes to get to the call that makes the exception
+    private const int UnconditionalPathWindow = 256;
+
+    public override (IReadOnlyList<ulong> DataReferences, IReadOnlyList<ulong> CallTargets) InspectUnconditionalPath(ApplicationAnalysisContext context, ulong address)
+    {
+        var dataReferences = new List<ulong>();
+        var callTargets = new List<ulong>();
+
+        var binary = context.Binary;
+        InstructionList body;
+
+        try
+        {
+            var raw = binary.MapVirtualAddressToRaw(address, false);
+            var content = binary.GetRawBinaryContent();
+
+            if (raw <= 0 || raw >= content.Length)
+                return (dataReferences, callTargets);
+
+            var length = (int)Math.Min(UnconditionalPathWindow, content.Length - raw);
+
+            // another function that starts inside the window is where this one ends
+            var nextFunction = context.GetAddressOfNextFunctionStart(address);
+
+            if (nextFunction > address)
+                length = (int)Math.Min((ulong)length, nextFunction - address);
+
+            body = X86Utils.Iterate(content.Slice((int)raw, length), address, binary.is32Bit);
+        }
+        catch
+        {
+            return (dataReferences, callTargets);
+        }
+
+        foreach (var insn in body)
+        {
+            switch (insn.FlowControl)
+            {
+                // what follows these depends on a test, or does not follow at all
+                case FlowControl.ConditionalBranch:
+                case FlowControl.IndirectBranch:
+                case FlowControl.Return:
+                case FlowControl.Interrupt:
+                case FlowControl.Exception:
+                    return (dataReferences, callTargets);
+
+                // a jump that goes further than the function can reach is a call that is the last thing it does (the functions
+                // known to start are too far apart to tell where one ends); a jump that stays near is not followed
+                case FlowControl.UnconditionalBranch:
+                    if (insn.Op0Kind == OpKind.NearBranch64 && (insn.NearBranchTarget < address || insn.NearBranchTarget >= address + UnconditionalPathWindow))
+                        callTargets.Add(insn.NearBranchTarget);
+
+                    return (dataReferences, callTargets);
+            }
+
             if (insn.Mnemonic == Mnemonic.Lea && insn.IsIPRelativeMemoryOperand)
                 dataReferences.Add(insn.IPRelativeMemoryAddress);
             else if (insn.Mnemonic == Mnemonic.Call && insn.Op0Kind == OpKind.NearBranch64)

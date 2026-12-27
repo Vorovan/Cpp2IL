@@ -62,6 +62,15 @@ public abstract class Cpp2IlInstructionSet
         => ([], []);
 
     /// <summary>
+    /// Like <see cref="InspectPotentialThrowHelper"/>, but only for the part of the function at <paramref name="address"/> that
+    /// every call of it runs: from its entry up to its first conditional branch or return. A function that throws only under a
+    /// condition (a null check, a bounds check) does so after a branch, so it is not found here, whereas a function that builds
+    /// or raises an exception whatever it is handed is. Instruction sets that cannot tell fall back to the potential helpers.
+    /// </summary>
+    public virtual (IReadOnlyList<ulong> DataReferences, IReadOnlyList<ulong> CallTargets) InspectUnconditionalPath(ApplicationAnalysisContext context, ulong address)
+        => InspectPotentialThrowHelper(context, address);
+
+    /// <summary>
     /// For a simple thunk function, returns the jump target. Returns 0 if the function at <paramref name="thunkAddress"/>
     /// is not such a thunk, or if this instruction set does not implement thunk following.
     /// </summary>

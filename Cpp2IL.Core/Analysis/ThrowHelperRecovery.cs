@@ -18,7 +18,7 @@ public static class ThrowHelperRecovery
 
     public static TypeAnalysisContext? GetThrownException(ApplicationAnalysisContext appContext, ulong address)
     {
-        var name = ResolveName(appContext, address, 0);
+        var name = ResolveName(appContext, address, MaxDepth, new Search());
 
         if (name == null)
             return null;
@@ -38,7 +38,8 @@ public static class ThrowHelperRecovery
         if (appContext.ExceptionRaisersByAddress.TryGetValue(address, out var cached))
             return cached;
 
-        var raise = appContext.GetOrCreateKeyFunctionAddresses().il2cpp_vm_exception_raise;
+        var keyFunctions = appContext.GetOrCreateKeyFunctionAddresses();
+        var raise = keyFunctions.il2cpp_vm_exception_raise;
 
         if (raise == 0)
             return false;
@@ -46,38 +47,67 @@ public static class ThrowHelperRecovery
         // grab the c++ exception raise method from the end of il2cpp::vm::Exception::Raise
         var nativeThrow = appContext.InstructionSet.InspectPotentialThrowHelper(appContext, raise).CallTargets.LastOrDefault();
 
-        // and then check if we're calling it
-        var result = nativeThrow != 0 && ReachesCall(appContext, address, nativeThrow, 0, []);
+        // and then check if we're calling it, or Raise itself, whichever the wrapper does
+        var wanted = new HashSet<ulong> { keyFunctions.ResolveTrampoline(raise), raise };
+
+        if (nativeThrow != 0)
+            wanted.Add(nativeThrow);
+
+        var result = nativeThrow != 0 && ReachesCall(appContext, address, wanted, 0, []);
 
         appContext.ExceptionRaisersByAddress[address] = result;
         return result;
     }
 
-    private static bool ReachesCall(ApplicationAnalysisContext appContext, ulong address, ulong wanted, int depth, HashSet<ulong> visited)
+    // A raiser raises whatever it is handed every time it is called, so only the way in that nothing can skip is followed:
+    // a function that raises when some test fails is not one
+    private static bool ReachesCall(ApplicationAnalysisContext appContext, ulong address, HashSet<ulong> wanted, int depth, HashSet<ulong> visited)
     {
-        if (address == wanted)
+        if (wanted.Contains(address))
             return true;
 
         if (depth >= MaxRaiserDepth || !visited.Add(address))
             return false;
 
-        var (_, callTargets) = appContext.InstructionSet.InspectPotentialThrowHelper(appContext, address);
+        var (_, callTargets) = appContext.InstructionSet.InspectUnconditionalPath(appContext, address);
 
         return callTargets.Any(target => ReachesCall(appContext, target, wanted, depth + 1, visited));
     }
 
-    private static string? ResolveName(ApplicationAnalysisContext appContext, ulong address, int depth)
+    // One lookup of the name of an exception, which has to know when the functions it came back to were still being looked at
+    private sealed class Search
     {
-        if (appContext.ThrowHelperNamesByAddress.TryGetValue(address, out var cached))
-            return cached;
+        public readonly HashSet<ulong> OnPath = [];
+        public int CutShort;
+    }
 
-        if (address == 0 || depth >= MaxDepth)
+    // The name of the exception that the function at the address builds or raises whatever it is handed, found in what it does
+    // before its first branch and in what it calls there, down to the given number of functions. Finding a name is final; not
+    // finding one only says that nothing is within that many functions of it, so a function looked at with less depth to spare
+    // by one lookup is looked at again by another that reaches it with more.
+    private static string? ResolveName(ApplicationAnalysisContext appContext, ulong address, int remaining, Search search)
+    {
+        if (address == 0)
             return null;
 
-        // Insert before recursing so a cycle terminates
-        appContext.ThrowHelperNamesByAddress[address] = null;
+        if (appContext.ThrowHelperNamesByAddress.TryGetValue(address, out var known) && known != null)
+            return known;
 
-        var (dataReferences, callTargets) = appContext.InstructionSet.InspectPotentialThrowHelper(appContext, address);
+        if (remaining <= 0)
+            return null;
+
+        if (appContext.ThrowHelperSearchDepthByAddress.TryGetValue(address, out var searched) && searched >= remaining)
+            return null;
+
+        // a function that is already being looked at is not looked at again from inside itself
+        if (!search.OnPath.Add(address))
+        {
+            search.CutShort++;
+            return null;
+        }
+
+        var cutBefore = search.CutShort;
+        var (dataReferences, callTargets) = appContext.InstructionSet.InspectUnconditionalPath(appContext, address);
 
         var name = FindExceptionName(appContext, dataReferences);
 
@@ -85,14 +115,20 @@ public static class ThrowHelperRecovery
         {
             foreach (var target in callTargets)
             {
-                name = ResolveName(appContext, target, depth + 1);
+                name = ResolveName(appContext, target, remaining - 1, search);
 
                 if (name != null)
                     break;
             }
         }
 
-        appContext.ThrowHelperNamesByAddress[address] = name;
+        search.OnPath.Remove(address);
+
+        if (name != null)
+            appContext.ThrowHelperNamesByAddress[address] = name;
+        else if (search.CutShort == cutBefore)
+            appContext.ThrowHelperSearchDepthByAddress.AddOrUpdate(address, remaining, (_, current) => Math.Max(current, remaining));
+
         return name;
     }
 

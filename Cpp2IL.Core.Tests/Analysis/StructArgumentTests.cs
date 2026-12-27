@@ -20,7 +20,7 @@ namespace Cpp2IL.Core.Tests.Analysis;
 /// </summary>
 public class StructArgumentTests
 {
-    private const ulong PassAt = 0x190000000, CtorAt = 0x190001000, UseAt = 0x190002000, MakeAt = 0x190003000, UseDaylightAt = 0x190004000;
+    private const ulong PassAt = 0x190000000, CtorAt = 0x190001000, UseAt = 0x190002000, MakeAt = 0x190003000, UseDaylightAt = 0x190004000, SharedAt = 0x190005000, CallSharedAt = 0x190006000;
 
     private AsmResolver.DotNet.TypeDefinition _recoveredPanel = null!;
 
@@ -52,6 +52,15 @@ public class StructArgumentTests
         app.MethodsByAddress[UseDaylightAt] = [gui.InjectMethodContext("UseDaylight", sys.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, daylight)];
 
         panel.Methods.Add(new BytesMethod(panel, "Make", MakeAt, AssembleMake(), sys.SystemVoidType, date, date, span));
+
+        // one body for two methods taking the same, as the linker makes of methods which compile to the same code
+        var int32 = app.GetAssemblyByName("mscorlib")!.GetTypeByFullName("System.Int32")!;
+        app.MethodsByAddress[SharedAt] =
+        [
+            gui.InjectMethodContext("Smaller", int32, MethodAttributes.Public | MethodAttributes.Static, int32, int32),
+            gui.InjectMethodContext("Lesser", int32, MethodAttributes.Public | MethodAttributes.Static, int32, int32)
+        ];
+        panel.Methods.Add(new BytesMethod(panel, "CallShared", CallSharedAt, AssembleCallShared(), int32, int32, int32));
 
         var assemblies = new AsmResolverDllOutputFormatIlRecovery().BuildAssemblies(app);
 
@@ -93,6 +102,27 @@ public class StructArgumentTests
 
         Assert.That(stored, Is.EquivalentTo(new[] { "Start", "End", "Delta" }));
         Assert.That(body.Instructions[body.Instructions.IndexOf(call) - 1].IsLdloc(), Is.True, "the struct itself is passed");
+    }
+
+    [Test]
+    public void AStaticBodySharedByMethodsOfOneSignatureIsOneOfThem()
+    {
+        var body = _recoveredPanel.Methods.First(m => m.Name == "CallShared").CilMethodBody!;
+
+        Assert.That(body.Instructions.Where(i => i.OpCode.Code == CilCode.Call).Select(CalledMethod), Is.EqualTo(new[] { "Smaller" }));
+    }
+
+    private static byte[] AssembleCallShared()
+    {
+        var a = new Assembler(64);
+        a.sub(rsp, 0x28);
+        a.call(SharedAt);
+        a.add(rsp, 0x28);
+        a.ret();
+
+        var stream = new MemoryStream();
+        a.Assemble(new StreamCodeWriter(stream), CallSharedAt);
+        return stream.ToArray();
     }
 
     private static byte[] AssembleMake()

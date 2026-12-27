@@ -294,12 +294,30 @@ public static class MetadataResolver
     /// <summary>
     /// Whether every candidate has the signature the first one has, end to end: staticness, parameter types
     /// in order, return type. Only then is the lifter's operand layout valid for whichever one is picked.
+    /// With parameters, instance methods must also be on one type, or the receiver is what tells them apart,
+    /// and generic ones are left to the pass that reads which of them the MethodInfo names.
     /// </summary>
     private static bool SameSignature(MethodAnalysisContext first, List<MethodAnalysisContext> candidates)
         => candidates.All(c => c.IsStatic == first.IsStatic
             && ReferenceEquals(c.ReturnType, first.ReturnType)
             && c.Parameters.Count == first.Parameters.Count
-            && !c.Parameters.Where((p, i) => !ReferenceEquals(p, first.Parameters[i])).Any());
+            && (c.Parameters.Count == 0
+                || (c is not ConcreteGenericMethodAnalysisContext
+                    && (c.IsStatic || ReferenceEquals(c.DeclaringType, first.DeclaringType))
+                    && SameParameterTypes(c, first))));
+
+    // Static methods which share a body with others of different signatures: those which take exactly what
+    // the arguments are known to be, if they are interchangeable among themselves.
+    private static MethodAnalysisContext? StaticByArgumentTypes(Instruction call, List<MethodAnalysisContext> candidates)
+    {
+        var first = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        var matches = candidates.Where(c => c.IsStatic && c is not ConcreteGenericMethodAnalysisContext
+                && c.Parameters.Count > 0 && first + c.Parameters.Count <= call.Operands.Count
+                && !c.Parameters.Where((p, i) => call.Operands[first + i] is not LocalVariable { Type: { } type } || !ReferenceEquals(type, p.ParameterType)).Any())
+            .ToList();
+
+        return matches.Count > 0 && AreInterchangeable(matches) ? PreferredOf(matches) : null;
+    }
 
     /// <summary>
     /// Resolves calls whose address maps to more than one method by matching the receiver's known
@@ -334,6 +352,14 @@ public static class MetadataResolver
                 var preferred = PreferredOf(candidates);
                 instruction.SetOperand(0, preferred);
                 preferred.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, preferred);
+                changed = true;
+                continue;
+            }
+
+            if (StaticByArgumentTypes(instruction, candidates) is { } byArguments)
+            {
+                instruction.SetOperand(0, byArguments);
+                byArguments.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, byArguments);
                 changed = true;
                 continue;
             }

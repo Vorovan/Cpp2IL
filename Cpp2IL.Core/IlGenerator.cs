@@ -1283,8 +1283,8 @@ public static class IlGenerator
 
     private static bool IsRuntimeMetadataType(string fullName) =>
         fullName.StartsWith("Il2Cpp", StringComparison.Ordinal)
-        || fullName.Contains("Rgctx", StringComparison.Ordinal)
-        || fullName.Contains("StaticFieldStorage", StringComparison.Ordinal);
+        || fullName.Contains("Rgctx")
+        || fullName.Contains("StaticFieldStorage");
 
     /// <summary>
     /// Reads what the image holds at a constant address, in the shape the access asks for. Returns null

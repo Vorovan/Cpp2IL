@@ -65,8 +65,8 @@ public static class InjectedCheckRemover
                 terminator.SetOperands(jumpTarget);
             }
 
-            block.Successors.Remove(thrower);
-            thrower.Predecessors.Remove(block);
+            // takes the phi operands which came along the edge with it
+            cfg.RemoveEdge(block, thrower);
             block.CalculateBlockType();
             removedAny = true;
 
@@ -91,7 +91,7 @@ public static class InjectedCheckRemover
         {
             case NullReference:
                 // x == 0 throws; x != 0 is what lets the code go on
-                return definition.OpCode == (throwsWhenTrue ? OpCode.CheckEqual : OpCode.CheckNotEqual) && definition.Operands[2] is Immediate { Value: 0 };
+                return definition.OpCode == (throwsWhenTrue ? OpCode.CheckEqual : OpCode.CheckNotEqual) && TestedAgainstZero(definition, out _);
 
             case IndexOutOfRange:
                 return definition.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual;
@@ -100,15 +100,28 @@ public static class InjectedCheckRemover
             // null for what is not of the type
             case InvalidCast:
             case ArrayTypeMismatch:
-                if (definition.OpCode != (throwsWhenTrue ? OpCode.CheckEqual : OpCode.CheckNotEqual) || definition.Operands[2] is not Immediate { Value: 0 })
+                if (definition.OpCode != (throwsWhenTrue ? OpCode.CheckEqual : OpCode.CheckNotEqual) || !TestedAgainstZero(definition, out var tested))
                     return false;
 
-                typeTest = FindTypeTest(definition.Operands[1], defOf);
+                typeTest = FindTypeTest(tested, defOf);
                 return typeTest != null;
 
             default:
                 return false;
         }
+    }
+
+    // Whether a comparison is one with zero, which the lifter writes on either side, and what it compares with it
+    private static bool TestedAgainstZero(Instruction comparison, out IOperand tested)
+    {
+        if (comparison.Operands[2] is Immediate { Value: 0 })
+        {
+            tested = comparison.Operands[1];
+            return true;
+        }
+
+        tested = comparison.Operands[2];
+        return comparison.Operands[1] is Immediate { Value: 0 };
     }
 
     // The type test the value is the answer of, with the copies of it looked through

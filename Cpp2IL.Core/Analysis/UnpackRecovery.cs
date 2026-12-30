@@ -323,7 +323,8 @@ public static class UnpackRecovery
     {
         lock (Refusals)
         {
-            Refusals[$"{step}: {reason}"] = Refusals.GetValueOrDefault($"{step}: {reason}") + 1;
+            var key = $"{step}: {reason}";
+            Refusals[key] = (Refusals.TryGetValue(key, out var count) ? count : 0) + 1;
         }
     }
 

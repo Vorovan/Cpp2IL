@@ -111,7 +111,7 @@ public static class ProbeDump
             if (cfg is null)
                 return;
 
-            WriteSummaryLine(string.Join(',',
+            WriteSummaryLine(string.Join(",",
                 Csv(method.FullName),
                 cfg.Instructions.Count,
                 method.Locals.Count,
@@ -167,7 +167,7 @@ public static class ProbeDump
 
     private static bool IsCandidate(ISILControlFlowGraph? cfg) =>
         cfg?.Instructions.Any(instruction =>
-            instruction.ToString().Contains("punpckl", StringComparison.OrdinalIgnoreCase)) == true;
+            instruction.ToString().IndexOf("punpckl", StringComparison.OrdinalIgnoreCase) >= 0) == true;
 
     private static string BuildDump(MethodAnalysisContext method, string phase)
     {
@@ -201,7 +201,8 @@ public static class ProbeDump
     private static string MethodFileName(MethodAnalysisContext method)
     {
         var name = method.FullName;
-        var hash = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(name)))[..8];
+        using var sha1 = SHA1.Create();
+        var hash = BitConverter.ToString(sha1.ComputeHash(Encoding.UTF8.GetBytes(name)), 0, 4).Replace("-", string.Empty);
 
         return $"{MiscUtils.CleanPathElement(name)}-{hash}";
     }

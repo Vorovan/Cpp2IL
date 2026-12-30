@@ -16,17 +16,13 @@ internal static class Il2CppRuntimeOffsets
         return app.MetadataVersion < 29 ? (is32 ? 0x18 : 0x30) : (is32 ? 0x1C : 0x38);
     }
 
-    public static long ClassStaticFields(ApplicationAnalysisContext app)
-    {
-        var is32 = app.Binary.is32Bit;
-        return app.MetadataVersion >= 112 ? (is32 ? 0x4C : 0x98) : (is32 ? 0x5C : 0xB8);
-    }
+    // The offsets into Il2CppClass move between Unity versions which share a metadata version, so 64-bit builds
+    // take them from the table measured for each Unity version
+    public static long ClassStaticFields(ApplicationAnalysisContext app) =>
+        !app.Binary.is32Bit ? app.ClassLayout.StaticFields : app.MetadataVersion >= 112 ? 0x4C : 0x5C;
 
-    public static long ClassRgctx(ApplicationAnalysisContext app)
-    {
-        var is32 = app.Binary.is32Bit;
-        return app.MetadataVersion >= 112 ? (is32 ? 0x50 : 0xA0) : (is32 ? 0x60 : 0xC0);
-    }
+    public static long ClassRgctx(ApplicationAnalysisContext app) =>
+        !app.Binary.is32Bit ? app.ClassLayout.RgctxData : app.MetadataVersion >= 112 ? 0x50 : 0x60;
 
     public static long ClassInitializedFlag(ApplicationAnalysisContext app)
     {
@@ -38,11 +34,8 @@ internal static class Il2CppRuntimeOffsets
         return is32 ? 0xBD : 0x135;
     }
 
-    public static long ClassVTable(ApplicationAnalysisContext app)
-    {
-        var is32 = app.Binary.is32Bit;
-        return app.MetadataVersion >= 112 ? (is32 ? 0xB8 : 0x130) : (is32 ? 0xC0 : 0x138);
-    }
+    public static long ClassVTable(ApplicationAnalysisContext app) =>
+        !app.Binary.is32Bit ? app.ClassLayout.VTable : app.MetadataVersion >= 112 ? 0xB8 : 0xC0;
 
     public static long DelegateInvokeImpl(ApplicationAnalysisContext app) =>
         3L * app.Binary.PointerSizeBytes;

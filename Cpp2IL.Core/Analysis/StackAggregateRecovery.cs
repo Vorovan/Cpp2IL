@@ -5,6 +5,7 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using LibCpp2IL;
 using LibCpp2IL.PE;
 
 namespace Cpp2IL.Core.Analysis;

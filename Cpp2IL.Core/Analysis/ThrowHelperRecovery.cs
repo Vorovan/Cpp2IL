@@ -5,11 +5,6 @@ using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Analysis;
 
-/// <summary>
-/// Finds exception throw helper functions. These eventually look up the type they throw by name
-/// (via <c>Class::FromName(corlib, "System", "NullReferenceException")</c>), so the type name appears
-/// as a plain C string in the helper's body.
-/// </summary>
 public static class ThrowHelperRecovery
 {
     private const int MaxDepth = 5;
@@ -155,10 +150,9 @@ public static class ThrowHelperRecovery
             return null;
         }
 
-        if (offset <= 0)
-            return null;
-
         var content = appContext.Binary.GetRawBinaryContent();
+        if (offset < 0 || offset >= content.Length)
+            return null;
         var end = offset;
 
         while (end < content.Length && end - offset < maxLength && content[(int)end] != 0)

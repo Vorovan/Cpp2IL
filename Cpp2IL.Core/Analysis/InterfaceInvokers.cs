@@ -17,7 +17,7 @@ internal static class InterfaceInvokers
     /// </summary>
     public static int? ArgumentCount(ApplicationAnalysisContext appContext, ulong address)
     {
-        var count = appContext.InterfaceInvokerArgumentsByAddress.GetOrAdd(address, static (a, app) => Read(app, a), appContext);
+        var count = appContext.InterfaceInvokerArgumentsByAddress.GetOrAdd(address, a => Read(appContext, a));
         return count < 0 ? null : count;
     }
 

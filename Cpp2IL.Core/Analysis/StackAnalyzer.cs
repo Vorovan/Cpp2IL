@@ -86,15 +86,19 @@ public class StackAnalyzer
             if (!_instructionState.TryGetValue(instruction, out var atInstruction))
                 continue;
 
+            if (TryGetFrameSetup(instruction, atInstruction.Size, out var aliasName, out var setupOffset))
+            {
+                aliases[aliasName] = setupOffset;
+                definitions.Add(instruction);
+                continue;
+            }
+
             switch (instruction)
             {
-                case { OpCode: OpCode.Move, Operands: [Register destination, Register { Name: "rsp" }] }:
-                    aliases[destination.Name] = atInstruction.Size;
-                    break;
-
-                // Only of a register that has been saved: it is the caller's, which nothing in this method has a use of the value
-                // of, and so is for this method to use as it likes. Any other has what its parameter was before it is made to
-                // point at the frame, and that is what the accesses ahead of that are of.
+                // The address of a slot, in a register which is not the frame pointer by name. Only of a register that has
+                // been saved: it is the caller's, which nothing in this method has a use of the value of, and so is for this
+                // method to use as it likes. Any other has what its parameter was before it is made to point at the frame,
+                // and that is what the accesses ahead of that are of.
                 case { OpCode: OpCode.Move, Operands: [Register destination, AddressOf { Target: StackOffset addressed }] }
                     when saved.ContainsKey(destination.Name):
                     aliases[destination.Name] = atInstruction.Size + addressed.Offset;
@@ -102,7 +106,8 @@ public class StackAnalyzer
                     break;
 
                 case { OpCode: OpCode.Move, Operands: [StackOffset slot, Register source] }:
-                    saved.TryAdd(source.Name, atInstruction.Size + slot.Offset);
+                    if (!saved.ContainsKey(source.Name))
+                        saved[source.Name] = atInstruction.Size + slot.Offset;
                     break;
             }
         }
@@ -111,52 +116,108 @@ public class StackAnalyzer
             return;
 
         // Following a register that gets reassigned would need flow analysis, so stop trusting it entirely
-        foreach (var instruction in graph.Instructions)
+        foreach (var block in graph.Blocks)
         {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register { Name: "rsp" }] } || definitions.Contains(instruction))
-                continue;
+            var isEpilogueBlock = block.BlockType is BlockType.Return or BlockType.TailCall;
 
-            if (instruction.Destination is not Register written)
-                continue;
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction.Destination is not Register written || IsDefinition(instruction))
+                    continue;
 
-            // the caller's value, back from where it was saved
-            if (instruction is { OpCode: OpCode.Move, Operands: [_, StackOffset restored] }
-                && saved.TryGetValue(written.Name, out var savedSlot)
-                && _instructionState.TryGetValue(instruction, out var atRestore) && atRestore.Size + restored.Offset == savedSlot)
-                continue;
+                // the caller's value, back: popped in an epilogue, or loaded from where it was saved
+                if (instruction is { OpCode: OpCode.Move, Operands: [_, StackOffset restored] }
+                    && (isEpilogueBlock
+                        || saved.TryGetValue(written.Name, out var savedSlot)
+                        && _instructionState.TryGetValue(instruction, out var atRestore) && atRestore.Size + restored.Offset == savedSlot))
+                    continue;
 
-            aliases.Remove(written.Name);
+                aliases.Remove(written.Name);
+            }
         }
 
         if (aliases.Count == 0)
             return;
 
-        foreach (var instruction in graph.Instructions)
+        foreach (var block in graph.Blocks)
         {
-            if (!_instructionState.TryGetValue(instruction, out var state))
-                continue;
+            // once a register has been given back its old value, it points at the frame no longer
+            var activeAliases = new Dictionary<string, int>(aliases);
 
-            // the address of something in the frame, worked out from the register
-            if (instruction is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [Register { Name: not null } target, Register { Name: var aliased }, Immediate displacement] }
-                && !target.Name.StartsWith("TEMP", StringComparison.Ordinal) && aliases.TryGetValue(aliased, out var aliasedOffset))
+            foreach (var instruction in block.Instructions)
             {
-                var addressed = aliasedOffset + (instruction.OpCode == OpCode.Add ? displacement.Value : -displacement.Value);
-
-                instruction.OpCode = OpCode.Move;
-                instruction.SetOperands(target, new AddressOf(new StackOffset((int)(addressed - state.Size))));
-                continue;
-            }
-
-            for (var i = 0; i < instruction.Operands.Count; i++)
-            {
-                if (instruction.Operands[i] is not MemoryOperand { Index: null, Scale: 0, Base: Register frameBase } memory)
+                if (!_instructionState.TryGetValue(instruction, out var state))
                     continue;
 
-                if (!aliases.TryGetValue(frameBase.Name, out var frameOffset))
-                    continue;
+                // the address of something in the frame, worked out from the register
+                if (instruction is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [Register { Name: not null } target, Register { Name: var aliased }, Immediate displacement] }
+                    && !target.Name.StartsWith("TEMP", StringComparison.Ordinal) && activeAliases.TryGetValue(aliased, out var aliasedOffset))
+                {
+                    var addressed = aliasedOffset + (instruction.OpCode == OpCode.Add ? displacement.Value : -displacement.Value);
 
-                instruction.SetOperand(i, new StackOffset((int)(frameOffset + memory.Addend - state.Size)));
+                    instruction.OpCode = OpCode.Move;
+                    instruction.SetOperands(target, new AddressOf(new StackOffset((int)(addressed - state.Size))));
+                    continue;
+                }
+
+                for (var i = 0; i < instruction.Operands.Count; i++)
+                {
+                    var op = instruction.Operands[i];
+                    var isAddressOf = op is AddressOf { Target: MemoryOperand };
+                    var maybeMem = op switch
+                    {
+                        MemoryOperand direct => direct,
+                        AddressOf { Target: MemoryOperand addressed } => addressed,
+                        _ => (MemoryOperand?)null
+                    };
+
+                    if (maybeMem is not { Index: null, Scale: 0, Base: Register frameBase } memory)
+                        continue;
+
+                    if (!activeAliases.TryGetValue(frameBase.Name, out var frameOffset))
+                        continue;
+
+                    var stackOffset = new StackOffset((int)(frameOffset + memory.Addend - state.Size));
+                    instruction.SetOperand(i, isAddressOf ? new AddressOf(stackOffset) : stackOffset);
+                }
+
+                if (instruction.Destination is Register written && !IsDefinition(instruction))
+                    activeAliases.Remove(written.Name);
             }
+        }
+
+        return;
+
+        bool IsDefinition(Instruction instruction) =>
+            definitions.Contains(instruction)
+            || _instructionState.TryGetValue(instruction, out var state) && TryGetFrameSetup(instruction, state.Size, out _, out _);
+    }
+
+    private static bool TryGetFrameSetup(Instruction instruction, int currentStackSize, out string aliasName, out int frameOffset)
+    {
+        aliasName = "";
+        frameOffset = 0;
+
+        switch (instruction)
+        {
+            case { OpCode: OpCode.Move, Operands: [Register destination, Register { Name: "rsp" or "esp" or "SP" }] }:
+                aliasName = destination.Name;
+                frameOffset = currentStackSize;
+                return true;
+            case { OpCode: OpCode.Move, Operands: [Register { Name: "rbp" or "ebp" or "X29" or "FP" } destination, AddressOf { Target: StackOffset slot }] }:
+                aliasName = destination.Name;
+                frameOffset = currentStackSize + slot.Offset;
+                return true;
+            case { OpCode: OpCode.Add, Operands: [Register { Name: "rbp" or "ebp" or "X29" or "FP" } destination, Register { Name: "rsp" or "esp" or "SP" }, Immediate delta] }:
+                aliasName = destination.Name;
+                frameOffset = currentStackSize + (int)delta.Value;
+                return true;
+            case { OpCode: OpCode.Subtract, Operands: [Register { Name: "rbp" or "ebp" or "X29" or "FP" } destination, Register { Name: "rsp" or "esp" or "SP" }, Immediate delta] }:
+                aliasName = destination.Name;
+                frameOffset = currentStackSize - (int)delta.Value;
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -202,30 +263,21 @@ public class StackAnalyzer
         }
     }
 
-    // Traverse the graph and calculate the stack state for each block and instruction
-    private void TraverseGraph(Block initialBlock, int initialVisitedBlockCount = 0)
+    private void TraverseGraph(Block initialBlock)
     {
         // A stack, i.e. depth-first like the original walk, so the recorded per-instruction states keep
         // the same order for graphs that converge.
-        var blockLevelState = new Stack<(Block, int)>();
-        blockLevelState.Push((initialBlock, initialVisitedBlockCount));
+        var worklist = new Stack<Block>();
+        worklist.Push(initialBlock);
+        var totalVisits = 0;
 
-        var processedCount = 0;
-
-        while (blockLevelState.Count > 0)
+        while (worklist.Count > 0)
         {
-            var (block, visitedBlockCount) = blockLevelState.Pop();
+            var block = worklist.Pop();
 
-            processedCount++;
-
-            if (MaxBlockVisitCount != -1 && processedCount > MaxBlockVisitCount)
-                throw new DecompilerException($"Stack state not settling! ({processedCount} blocks already visited)");
-
-            // Copy current state
             var incomingState = _inComingState[block];
             var currentState = incomingState.Copy();
 
-            // Process instructions
             foreach (var instruction in block.Instructions)
             {
                 _instructionState[instruction] = currentState;
@@ -238,21 +290,19 @@ public class StackAnalyzer
                 }
                 else if (block.Instructions[^1] == instruction && block.BlockType == BlockType.TailCall)
                 {
-                    // Tail calls clear stack
                     currentState = currentState.Copy();
                     currentState.Size = 0;
                 }
             }
 
-            // Tail calls clear stack
             if (block.BlockType == BlockType.TailCall)
                 currentState.Size = 0;
 
             _outGoingState[block] = currentState;
 
-            visitedBlockCount++;
+            if (MaxBlockVisitCount != -1 && ++totalVisits > MaxBlockVisitCount)
+                throw new DecompilerException($"Stack state not settling! ({totalVisits} blocks already visited)");
 
-            // Visit successors
             foreach (var successor in block.Successors)
             {
                 if (_inComingState.TryGetValue(successor, out var existingState))
@@ -267,25 +317,19 @@ public class StackAnalyzer
                         _conflictingMerges.Add(successor);
                         continue;
                     }
-
-                    _inComingState[successor] = currentState.Copy();
-                    blockLevelState.Push((successor, visitedBlockCount + 1));
-                    continue;
                 }
 
                 // Set incoming delta and add to queue
                 _inComingState[successor] = currentState.Copy();
-                blockLevelState.Push((successor, visitedBlockCount + 1));
+                worklist.Push(successor);
             }
         }
     }
 
     private static void ReplaceStackWithRegisters(MethodAnalysisContext method)
     {
-        var instructions = method.ControlFlowGraph!.Instructions;
-
-        // Replace stack offset operands
-        foreach (var instruction in instructions)
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        foreach (var instruction in block.Instructions)
         {
             for (var i = 0; i < instruction.Operands.Count; i++)
             {

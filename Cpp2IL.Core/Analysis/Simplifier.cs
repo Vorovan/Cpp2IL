@@ -239,6 +239,7 @@ public static class Simplifier
             IOperand replacement, bool stopAtJoins, int maxReplacements, Dictionary<LocalVariable, int> useCounts)
         {
             var readsMutableMemory = IsMutableMemoryRead(replacement);
+            var ownCopy = OwnCopyReadBy(replacement);
             var replacementLocal = replacement as LocalVariable;
             var replacedCount = 0;
 
@@ -312,7 +313,7 @@ public static class Simplifier
                         break;
                     }
 
-                    if (readsMutableMemory && MayMutateMemory(instruction))
+                    if (readsMutableMemory && MayMutateMemory(instruction) && !(ownCopy != null && IsStoreElsewhere(instruction, ownCopy)))
                     {
                         stopped = true;
                         break;
@@ -350,6 +351,19 @@ public static class Simplifier
         private static bool IsMutableMemoryRead(IOperand operand) =>
             operand is FieldReference or ArrayAccess or ArrayLength
             || (operand is MemoryOperand mem && !mem.IsConstant);
+
+        // The struct parameter, passed by value, which the value is read from. It is the method's own copy, so a write
+        // to anything else leaves what is read as it was
+        private static LocalVariable? OwnCopyReadBy(IOperand operand) =>
+            operand is FieldReference { Field.IsStatic: false, Local: { IsThis: false, ParameterIndex: >= 0, Type.IsValueType: true } parameter }
+                ? parameter
+                : null;
+
+        // A store which writes no part of the local, and takes no address which could be used to
+        private static bool IsStoreElsewhere(Instruction instruction, LocalVariable local) =>
+            instruction is { OpCode: OpCode.Move, Operands: [var target, var value] }
+            && target is not AddressOf && value is not AddressOf
+            && !OperandReferencesLocal(target, local);
 
         private static bool MayMutateMemory(Instruction instruction)
         {

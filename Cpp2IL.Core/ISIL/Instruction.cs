@@ -96,6 +96,7 @@ public class Instruction : IOperand
                 or OpCode.CheckEqual or OpCode.CheckGreater or OpCode.CheckLess
                 or OpCode.CheckNotEqual or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual
                 or OpCode.Newobj or OpCode.NewArr or OpCode.Box
+                or OpCode.Convert or OpCode.Pack or OpCode.Part or OpCode.Isinst or OpCode.Castclass
                 when _operands.Count > 0 && !IsConstantValue(_operands[0]) => 0,
 
             OpCode.Call or OpCode.IndirectCall
@@ -174,7 +175,7 @@ public class Instruction : IOperand
         var sources = OpCode switch
         {
             OpCode.Move or OpCode.ConditionalJump
-                or OpCode.ShiftStack or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
+                or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
                 or OpCode.Convert
                 or OpCode.Newobj
                 => [_operands[1]],
@@ -284,8 +285,11 @@ public class Instruction : IOperand
                 action(local, state);
                 break;
             case MemoryOperand memory:
-                if (memory.Base is LocalVariable baseLocal)
+                if (memory.Base is LocalVariable baseLocal && (includeStaticFieldLocals || !IsStaticFieldMember(memory)))
                     action(baseLocal, state);
+                // an element access as the base reads the array behind it
+                else if (memory.Base is ArrayAccess baseElement)
+                    ForEachOperandLocal(baseElement, state, action, includeStaticFieldLocals);
                 if (memory.Index is LocalVariable indexLocal)
                     action(indexLocal, state);
                 break;
@@ -338,8 +342,13 @@ public class Instruction : IOperand
                 yield return local;
                 break;
             case MemoryOperand memory:
-                if (memory.Base is LocalVariable baseLocal)
+                if (memory.Base is LocalVariable baseLocal && (includeStaticFieldLocals || !IsStaticFieldMember(memory)))
                     yield return baseLocal;
+                else if (memory.Base is ArrayAccess baseElement)
+                {
+                    foreach (var nested in EnumerateOperandLocals(baseElement, includeStaticFieldLocals))
+                        yield return nested;
+                }
                 if (memory.Index is LocalVariable indexLocal)
                     yield return indexLocal;
                 break;
@@ -361,6 +370,12 @@ public class Instruction : IOperand
                 break;
         }
     }
+
+    // A member of a struct that a static field holds is reached through the field, the way a whole static field is, so
+    // the pointer to the static storage it is an offset from is not read for it
+    private static bool IsStaticFieldMember(MemoryOperand memory) =>
+        memory is { Index: null, Scale: 0, Base: LocalVariable { Type: StaticFieldStorageTypeAnalysisContext storage } }
+        && IlGenerator.ResolveStaticFieldPath(storage.OwnerType, memory.Addend, memory.Width) is { Count: > 0 };
 
     public static bool IsConstantValue(IOperand operand) =>
         operand switch

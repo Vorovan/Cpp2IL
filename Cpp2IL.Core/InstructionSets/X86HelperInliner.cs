@@ -3,6 +3,7 @@ using System.Linq;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Model.Contexts;
 using Iced.Intel;
+using LibCpp2IL;
 
 namespace Cpp2IL.Core.InstructionSets;
 
@@ -110,7 +111,7 @@ internal static class X86HelperInliner
 
         address = X86InstructionSet.ResolveThunkTarget(appContext, address) ?? address;
 
-        return appContext.InlinableHelpersByAddress.GetOrAdd(address, static (a, app) => Read(app, a), appContext);
+        return appContext.InlinableHelpersByAddress.GetOrAdd(address, a => Read(appContext, a));
     }
 
     private static Helper? Read(ApplicationAnalysisContext appContext, ulong address)

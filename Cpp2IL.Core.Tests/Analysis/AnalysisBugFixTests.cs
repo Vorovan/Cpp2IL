@@ -499,6 +499,38 @@ public class AnalysisBugFixTests
     }
 
     [Test]
+    public void LocalVariables_TypesPhiOfClassPointersLoadedSeparately()
+    {
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var type = appContext.SystemTypes.SystemStringType;
+
+        // both arms of a class init check load the class pointer, each time making a new type for it
+        var first = new LocalVariable("first", new Register(1, "rax", 1));
+        var second = new LocalVariable("second", new Register(1, "rax", 2));
+        var joined = new LocalVariable("joined", new Register(1, "rax", 3));
+
+        var cfg = new ISILControlFlowGraph([
+            new(0, OpCode.Move, first, type),
+            new(1, OpCode.Move, second, type),
+            new(2, OpCode.Phi, joined, first, second),
+            new(3, OpCode.Return),
+        ]);
+
+        var method = new InjectedMethodAnalysisContext(
+            appContext.SystemTypes.SystemObjectType, "LoadsClass", appContext.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, [])
+        {
+            ControlFlowGraph = cfg,
+            Locals = [first, second, joined],
+            ParameterLocals = [],
+        };
+
+        LocalVariables.ResolveTypesAndFields(method);
+
+        Assert.That(joined.Type, Is.TypeOf<RuntimeClassTypeAnalysisContext>());
+        Assert.That(((RuntimeClassTypeAnalysisContext)joined.Type!).RepresentedType, Is.SameAs(type));
+    }
+
+    [Test]
     public void DeadCodeEliminator_RunPostSsaRemovesOverwrittenDeadDefAndKeepsLiveSelfUse()
     {
         var v0 = new LocalVariable("v0", new Register(1, "rax"));

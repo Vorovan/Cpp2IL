@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -14,8 +15,72 @@ public static class GenericInstanceFieldLayout
     public static long HeaderSize(TypeAnalysisContext type, int pointerSize) =>
         type.IsValueType ? 0 : 2L * pointerSize;
 
-    public static FieldAnalysisContext? FindFieldAtOffset(TypeAnalysisContext definition, long targetOffset) =>
-        GetLayout(definition)?.FirstOrDefault(pair => pair.Offset == targetOffset).Field;
+    /// <summary>
+    /// The instance field at an offset into an object or struct of the type, inherited fields included. A field
+    /// of an instantiation comes back with the type arguments filled in. Null when the offset can't be told
+    /// without guessing.
+    /// </summary>
+    public static FieldAnalysisContext? FindFieldAtOffset(TypeAnalysisContext owner, long targetOffset)
+    {
+        var pointerSize = owner.AppContext.Binary.PointerSizeBytes;
+        var offset = HeaderSize(owner, pointerSize);
+        return FindField(owner, targetOffset, pointerSize, ref offset, [], out _);
+    }
+
+    // Base classes first, carrying the offset on into the type's own fields. layoutKnown says the whole of the
+    // type was laid out, so that what derives from it can go on from where it ended.
+    private static FieldAnalysisContext? FindField(TypeAnalysisContext owner, long targetOffset, int pointerSize,
+        ref long offset, HashSet<TypeAnalysisContext> visited, out bool layoutKnown)
+    {
+        layoutKnown = false;
+        var instance = owner as GenericInstanceTypeAnalysisContext;
+        var definition = instance?.GenericType ?? owner;
+        if (!visited.Add(definition) || instance?.GenericArguments.Any(a => a.IsValueType) == true)
+            return null;
+
+        var baseType = definition.BaseType;
+        if (baseType != null)
+        {
+            if (instance != null)
+                baseType = GenericInstantiation.Instantiate(baseType, instance.GenericArguments, []);
+
+            var inherited = FindField(baseType, targetOffset, pointerSize, ref offset, visited, out var baseKnown);
+            if (inherited != null || !baseKnown)
+                return inherited;
+
+            if (offset % pointerSize != 0)
+                return null; // avoid guessing base tail padding
+        }
+
+        foreach (var declaredField in definition.Fields)
+        {
+            if (declaredField.IsStatic)
+                continue;
+
+            var field = instance == null ? declaredField : new ConcreteGenericFieldAnalysisContext(declaredField, instance);
+            if (GetSizeAndAlignment(field.FieldType, pointerSize) is not var (size, alignment))
+                return null;
+
+            if (instance != null || definition.GenericParameters.Count > 0)
+            {
+                offset = (offset + alignment - 1) & ~(alignment - 1);
+            }
+            else
+            {
+                if (field.Offset < offset)
+                    return null;
+                offset = field.Offset;
+            }
+
+            if (offset == targetOffset)
+                return field;
+
+            offset += size;
+        }
+
+        layoutKnown = true;
+        return null;
+    }
 
     /// <summary>
     /// Instance field offsets of a type whose metadata offsets are unusable, computed from field types.
@@ -33,7 +98,7 @@ public static class GenericInstanceFieldLayout
 
         var pointerSize = definition.AppContext.Binary.PointerSizeBytes;
 
-        // Inherited instance fields shift the layout; not modelled, so bail rather than guess
+        // Inherited instance fields shift the layout; not modelled here, so bail rather than guess
         if (!definition.IsValueType)
             for (var baseType = definition.BaseType; baseType != null; baseType = baseType.BaseType)
                 if (baseType.Fields.Any(f => !f.IsStatic))
@@ -61,23 +126,7 @@ public static class GenericInstanceFieldLayout
 
     private static (long Size, long Alignment)? GetSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize, int depth = 0)
     {
-        if (fieldType is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext || !fieldType.IsValueType)
-            return (pointerSize, pointerSize);
-
-        if (fieldType.IsEnumType && fieldType.Fields.FirstOrDefault(f => !f.IsStatic) is { } underlying)
-            return GetSizeAndAlignment(underlying.FieldType, pointerSize, depth);
-
-        var primitive = fieldType.FullName switch
-        {
-            "System.Boolean" or "System.Byte" or "System.SByte" => (1L, 1L),
-            "System.Int16" or "System.UInt16" or "System.Char" => (2L, 2L),
-            "System.Int32" or "System.UInt32" or "System.Single" => (4L, 4L),
-            "System.Int64" or "System.UInt64" or "System.Double" => (8L, 8L),
-            "System.IntPtr" or "System.UIntPtr" => ((long)pointerSize, (long)pointerSize),
-            _ => ((long, long)?)null
-        };
-
-        if (primitive is not null)
+        if (AnalysisHelpers.PrimitiveSizeAndAlignment(fieldType, pointerSize) is { } primitive)
             return primitive;
 
         // A user-defined struct: same layout rules, one level deeper

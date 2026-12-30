@@ -15,6 +15,11 @@ public class LocalVariable(string name, Register register, TypeAnalysisContext? 
     public bool IsThis = false;
     public bool IsReturn = false;
     public bool IsMethodInfo = false;
+
+    /// <summary>
+    /// The value is only ever constants and sums with them, so whatever else is known about it, it is a number.
+    /// </summary>
+    public bool IsCounter = false;
     public int ParameterIndex = -1;
 
     public override string ToString() => Type == null ? $"{Name} @ {Register}" : $"{Name} @ {Register} ({Type.FullName})";

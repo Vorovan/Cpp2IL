@@ -499,6 +499,79 @@ public class AnalysisBugFixTests
     }
 
     [Test]
+    public void LocalVariables_TypesLoopCounterAsInteger()
+    {
+        var appContext = TestGameLoader.LoadSimple2019Game();
+
+        var start = new LocalVariable("start", new Register(1, "rbx", 1));
+        var counter = new LocalVariable("counter", new Register(1, "rbx", 2));
+        var next = new LocalVariable("next", new Register(1, "rbx", 3));
+        var zeroed = new LocalVariable("zeroed", new Register(2, "rsi", 1));
+        var condition = new LocalVariable("condition", new Register(3, "TEMP", 1));
+        // the register goes on to hold a string, and the two are joined where neither is read any more
+        var text = new LocalVariable("text", new Register(1, "rbx", 4)) { Type = appContext.SystemTypes.SystemStringType };
+        var reused = new LocalVariable("reused", new Register(1, "rbx", 5));
+
+        var cfg = new ISILControlFlowGraph([
+            new(0, OpCode.Move, start, new Immediate(0)),
+            new(1, OpCode.Move, zeroed, new Immediate(0)),
+            new(2, OpCode.Phi, counter, start, next),
+            new(3, OpCode.Add, next, counter, new Immediate(1)),
+            new(4, OpCode.CheckLess, condition, next, new Immediate(4)),
+            new(5, OpCode.Phi, reused, text, counter),
+            new(6, OpCode.Return, zeroed),
+        ]);
+
+        var method = new InjectedMethodAnalysisContext(
+            appContext.SystemTypes.SystemObjectType, "Counts", appContext.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, [])
+        {
+            ControlFlowGraph = cfg,
+            Locals = [start, counter, next, zeroed, condition, text, reused],
+            ParameterLocals = [],
+        };
+
+        LocalVariables.ResolveTypesAndFields(method);
+
+        Assert.That(counter.Type, Is.SameAs(appContext.SystemTypes.SystemInt32Type));
+        Assert.That(next.Type, Is.SameAs(appContext.SystemTypes.SystemInt32Type));
+        Assert.That(start.Type, Is.SameAs(appContext.SystemTypes.SystemInt32Type));
+        Assert.That(zeroed.Type, Is.Null, "a zero on its own may as well be a null reference");
+    }
+
+    [Test]
+    public void LocalVariables_TypesCopyFromItsSourceBeforeWhatReadsIt()
+    {
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var baseType = appContext.SystemTypes.SystemObjectType;
+        var derived = appContext.SystemTypes.SystemStringType;
+
+        var created = new LocalVariable("created", new Register(1, "rax", 1));
+        var held = new LocalVariable("held", new Register(2, "rbx", 1));
+        var argument = new LocalVariable("argument", new Register(3, "rcx", 1)) { Type = baseType };
+
+        // the copy handing the value on as the base class is met first, as happens when the blocks are not in the order
+        // they run in
+        var cfg = new ISILControlFlowGraph([
+            new(0, OpCode.Newobj, created, derived),
+            new(1, OpCode.Move, argument, held),
+            new(2, OpCode.Move, held, created),
+            new(3, OpCode.Return, argument),
+        ]);
+
+        var method = new InjectedMethodAnalysisContext(
+            baseType, "Copies", appContext.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, [])
+        {
+            ControlFlowGraph = cfg,
+            Locals = [created, held, argument],
+            ParameterLocals = [],
+        };
+
+        LocalVariables.ResolveTypesAndFields(method);
+
+        Assert.That(held.Type, Is.SameAs(derived));
+    }
+
+    [Test]
     public void LocalVariables_TypesPhiOfClassPointersLoadedSeparately()
     {
         var appContext = TestGameLoader.LoadSimple2019Game();

@@ -182,10 +182,12 @@ public static class LocalVariables
         SeedComparisonResults(method);
         SeedFloatLiterals(method);
         SeedProducedTypes(method);
+        var counters = MarkCounters(method);
 
         MetadataResolver.ResolveConstructorCalls(method);
 
         var buckets = CollectFixpointBuckets(method.ControlFlowGraph!);
+        buckets.Counters = counters;
 
         RunFixpoint(method, buckets);
 
@@ -200,52 +202,52 @@ public static class LocalVariables
         public readonly List<Instruction> IndirectCalls = [];
         public readonly List<Instruction> MemInstructions = [];
         public readonly List<Instruction> PropInstructions = [];
+        public List<LocalVariable> Counters = [];
         public Dictionary<LocalVariable, LocalVariable>? AddressesOf;
     }
 
     private static FixpointBuckets CollectFixpointBuckets(ISILControlFlowGraph cfg)
     {
         var buckets = new FixpointBuckets();
-        var blocks = cfg.Blocks;
 
-        for (var b = 0; b < blocks.Count; b++)
+        // Breadth first from the entry, not in the order of the block list, which goes by block number: a copy has to
+        // be typed from what it copies before anything that reads it gets to type it the other way round
+        var instructions = cfg.Instructions;
+
+        for (var i = 0; i < instructions.Count; i++)
         {
-            var instructions = blocks[b].Instructions;
-            for (var i = 0; i < instructions.Count; i++)
+            var instr = instructions[i];
+            var op = instr.OpCode;
+            if (op == OpCode.Nop)
+                continue;
+
+            if (op is OpCode.Call or OpCode.CallVoid)
+                buckets.Calls.Add(instr);
+            else if (op == OpCode.IndirectCall)
+                buckets.IndirectCalls.Add(instr);
+            else if (op is OpCode.Move or OpCode.Phi
+                     or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
+                     or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
+                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.Part)
             {
-                var instr = instructions[i];
-                var op = instr.OpCode;
-                if (op == OpCode.Nop)
-                    continue;
+                buckets.PropInstructions.Add(instr);
 
-                if (op is OpCode.Call or OpCode.CallVoid)
-                    buckets.Calls.Add(instr);
-                else if (op == OpCode.IndirectCall)
-                    buckets.IndirectCalls.Add(instr);
-                else if (op is OpCode.Move or OpCode.Phi
-                         or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
-                         or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
-                         or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.Part)
+                if (op == OpCode.Move
+                    && instr.Operands[0] is LocalVariable pointer
+                    && instr.Operands[1] is AddressOf { Target: LocalVariable pointee })
                 {
-                    buckets.PropInstructions.Add(instr);
-
-                    if (op == OpCode.Move
-                        && instr.Operands[0] is LocalVariable pointer
-                        && instr.Operands[1] is AddressOf { Target: LocalVariable pointee })
-                    {
-                        buckets.AddressesOf ??= new Dictionary<LocalVariable, LocalVariable>();
-                        buckets.AddressesOf[pointer] = pointee;
-                    }
+                    buckets.AddressesOf ??= new Dictionary<LocalVariable, LocalVariable>();
+                    buckets.AddressesOf[pointer] = pointee;
                 }
+            }
 
-                var operands = instr.Operands;
-                for (var j = 0; j < operands.Count; j++)
+            var operands = instr.Operands;
+            for (var j = 0; j < operands.Count; j++)
+            {
+                if (operands[j] is MemoryOperand { Index: null, Scale: 0, Base: LocalVariable })
                 {
-                    if (operands[j] is MemoryOperand { Index: null, Scale: 0, Base: LocalVariable })
-                    {
-                        buckets.MemInstructions.Add(instr);
-                        break;
-                    }
+                    buckets.MemInstructions.Add(instr);
+                    break;
                 }
             }
         }
@@ -287,8 +289,20 @@ public static class LocalVariables
             if (buckets.Calls.Count > 0)
                 changed |= TypeAddressedLocals(method, buckets.Calls);
 
+            // A type flows from a value to its copies before it is guessed the other way round, from a use back to what
+            // was copied: otherwise a value known to be of a subclass ends up as the base class some call takes
             if (buckets.PropInstructions.Count > 0)
-                changed |= PropagateTypesOnce(method, buckets.PropInstructions);
+            {
+                changed |= PropagateTypesOnce(method, buckets.PropInstructions, false);
+
+                // a counter that nothing has said more about by now is a plain int
+                if (!changed)
+                    foreach (var counter in buckets.Counters)
+                        changed |= SetTypeIfUnknown(counter, method.AppContext.SystemTypes.SystemInt32Type);
+
+                if (!changed)
+                    changed |= PropagateTypesOnce(method, buckets.PropInstructions, true);
+            }
         }
     }
 
@@ -384,6 +398,70 @@ public static class LocalVariables
         }
     }
     
+    // A value made of nothing but constants and sums with them, as a loop counter is, is a number. Often nothing says which
+    // kind, and left open to any type it takes that of whatever the same register goes on to hold
+    private static List<LocalVariable> MarkCounters(MethodAnalysisContext method)
+    {
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        var pointers = new HashSet<LocalVariable>();
+
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.Destination is LocalVariable destination)
+            {
+                if (!definitions.TryGetValue(destination, out var list))
+                    definitions[destination] = list = [];
+                list.Add(instruction);
+            }
+
+            foreach (var operand in instruction.Operands)
+            {
+                if (operand is MemoryOperand { Base: LocalVariable memoryBase })
+                    pointers.Add(memoryBase);
+                else if (operand is AddressOf { Target: LocalVariable addressed })
+                    pointers.Add(addressed);
+            }
+        }
+
+        static bool CanMakeNumber(Instruction definition) =>
+            definition.OpCode is OpCode.Move or OpCode.Phi or OpCode.Add or OpCode.Subtract
+            && definition.Operands.Skip(1).All(o => o is Immediate or LocalVariable);
+
+        var numbers = new HashSet<LocalVariable>(definitions
+            .Where(d => !pointers.Contains(d.Key) && d.Value.All(CanMakeNumber))
+            .Select(d => d.Key));
+
+        bool MadeOfNumbers(LocalVariable local) =>
+            definitions[local].All(d => d.Operands.Skip(1).All(o => o is not LocalVariable source || numbers.Contains(source)));
+
+        while (numbers.RemoveWhere(local => !MadeOfNumbers(local)) > 0) { }
+
+        // A constant alone may as well be a null reference, so there has to be a sum somewhere along the way
+        var summed = new HashSet<LocalVariable>(numbers.Where(n => definitions[n].Any(d => d.OpCode is OpCode.Add or OpCode.Subtract)));
+
+        bool TakesFromSum(LocalVariable local) =>
+            definitions[local].Any(d => d.Operands.Skip(1).Any(o => o is LocalVariable source && summed.Contains(source)));
+
+        var changed = summed.Count > 0;
+        while (changed)
+        {
+            changed = false;
+            foreach (var local in numbers)
+                if (!summed.Contains(local) && TakesFromSum(local))
+                    changed |= summed.Add(local);
+        }
+
+        foreach (var local in summed)
+            local.IsCounter = true;
+
+        return summed.ToList();
+    }
+
+    private static bool IsNumberType(TypeAnalysisContext type) =>
+        type.IsEnumType || type.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+            or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Char"
+            or "System.IntPtr" or "System.UIntPtr";
+
     public static bool TypeAddressedLocals(MethodAnalysisContext method)
     {
         var changed = false;
@@ -430,7 +508,7 @@ public static class LocalVariables
 
     private static bool SetTypeIfUnknown(LocalVariable local, TypeAnalysisContext? type)
     {
-        if (type == null || local.Type != null)
+        if (type == null || local.Type != null || (local.IsCounter && !IsNumberType(type)))
             return false;
 
         local.Type = type;
@@ -524,7 +602,7 @@ public static class LocalVariables
         return changed;
     }
 
-    private static bool PropagateTypesOnce(MethodAnalysisContext method, List<Instruction> propInstructions)
+    private static bool PropagateTypesOnce(MethodAnalysisContext method, List<Instruction> propInstructions, bool backwards)
     {
         var changed = false;
         var ptrSize = method.AppContext.Binary.PointerSizeBytes;
@@ -536,10 +614,10 @@ public static class LocalVariables
             switch (instruction.OpCode)
             {
                 case OpCode.Move:
-                    changed |= PropagateMove(instruction, ptrSize);
+                    changed |= PropagateMove(instruction, ptrSize, backwards);
                     break;
                 case OpCode.Phi:
-                    changed |= PropagatePhi(instruction, objType);
+                    changed |= PropagatePhi(instruction, objType, backwards);
                     break;
                 case OpCode.Part:
                     changed |= StackAggregateRecovery.TryResolvePart(instruction);
@@ -666,7 +744,7 @@ public static class LocalVariables
             _ => null,
         };
 
-    private static bool PropagateMove(Instruction move, int pointerSize)
+    private static bool PropagateMove(Instruction move, int pointerSize, bool backwards)
     {
         var destination = move.Operands[0];
         var source = move.Operands[1];
@@ -676,7 +754,7 @@ public static class LocalVariables
             if (SetTypeIfUnknown(destLocal, sourceLocal.Type))
                 return true;
 
-            if (destLocal.Type != null && !IsSyntheticHandleOrByRef(destLocal.Type))
+            if (backwards && destLocal.Type != null && !IsSyntheticHandleOrByRef(destLocal.Type))
                 return SetTypeIfUnknown(sourceLocal, destLocal.Type);
 
             return false;
@@ -729,7 +807,7 @@ public static class LocalVariables
             or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
             or ByRefTypeAnalysisContext;
 
-    private static bool PropagatePhi(Instruction phi, TypeAnalysisContext objectType)
+    private static bool PropagatePhi(Instruction phi, TypeAnalysisContext objectType, bool backwards)
     {
         if (phi.Operands[0] is not LocalVariable destination)
             return false;
@@ -767,11 +845,15 @@ public static class LocalVariables
                 }
             }
 
+            // a counter joined with something else is the register being reused, not one value of the other type
+            if (joined != null && !IsNumberType(joined) && phi.Operands.Skip(1).Any(o => o is LocalVariable { IsCounter: true }))
+                conflict = true;
+
             if (!conflict && joined != null && (!hasSynthetic || (allTyped && AllInputsSameType(phi, joined))))
                 changed |= SetTypeIfUnknown(destination, joined);
         }
 
-        if (destination.Type != null && !IsSyntheticHandleOrByRef(destination.Type))
+        if (backwards && destination.Type != null && !IsSyntheticHandleOrByRef(destination.Type))
         {
             for (var i = 1; i < phi.Operands.Count; i++)
             {

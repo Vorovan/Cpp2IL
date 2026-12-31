@@ -905,6 +905,21 @@ public static class IlGenerator
             return;
         }
 
+        if (expectedType is { } zeroed && IsZeroConstant(operand) && HasNoConstantDefault(zeroed))
+        {
+            PushDefaultOf(zeroed, instructions);
+            return;
+        }
+
+        if (operand is Immediate constant && expectedType?.FullName is "System.Single" or "System.Double")
+        {
+            if (expectedType.FullName == "System.Single")
+                instructions.Add(CilOpCodes.Ldc_R4, SingleOf(constant.Value));
+            else
+                instructions.Add(CilOpCodes.Ldc_R8, DoubleOf(constant.Value));
+            return;
+        }
+
         switch (operand)
         {
             case Immediate { Value: >= int.MinValue and <= int.MaxValue } immediate:
@@ -1138,6 +1153,18 @@ public static class IlGenerator
             return;
         }
 
+        // a number on the stack would not do for a struct: clear one in a local and load that
+        if (HasNoConstantDefault(type))
+        {
+            var signature = type.ToTypeSignature();
+            var cleared = new CilLocalVariable(signature);
+            instructions.Owner.LocalVariables.Add(cleared);
+            instructions.Add(CilOpCodes.Ldloca, cleared);
+            instructions.Add(CilOpCodes.Initobj, signature.ToTypeDefOrRef());
+            instructions.Add(CilOpCodes.Ldloc, cleared);
+            return;
+        }
+
         switch (type.FullName)
         {
             case "System.Single": instructions.Add(CilOpCodes.Ldc_R4, 0f); break;
@@ -1172,6 +1199,31 @@ public static class IlGenerator
         operand is LocalVariable { Type: { } type } && type == context.AppContext.SystemTypes.SystemBooleanType;
 
     private static bool IsZeroConstant(IOperand operand) => operand is Immediate { Value: 0 };
+
+    // An integer written where a float is held is its bit pattern: mov dword [rax+10h], 3F800000h stores 1f. A small one
+    // would only be a denormal that way, which nobody writes, so that stays the number it looks like.
+    internal static float SingleOf(long value) =>
+        value is > -0x800000 and < 0x800000 || value is < int.MinValue or > uint.MaxValue
+            ? value
+            : BitConverter.ToSingle(BitConverter.GetBytes(unchecked((int)value)), 0);
+
+    internal static double DoubleOf(long value) =>
+        value is > -0x10000000000000 and < 0x10000000000000 ? value : BitConverter.Int64BitsToDouble(value);
+
+    // A struct, as opposed to a number or an enum. A generic parameter of some other method inside it could not be named
+    // from here, so those are left alone.
+    private static bool HasNoConstantDefault(TypeAnalysisContext type) =>
+        type is { IsValueType: true, IsEnumType: false } && !HasGenericParameters(type) && type.FullName is not
+            ("System.Boolean" or "System.Char" or "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+            or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr"
+            or "System.UIntPtr" or "System.Single" or "System.Double" or "System.Void");
+
+    private static bool HasGenericParameters(TypeAnalysisContext type) => type switch
+    {
+        GenericParameterTypeAnalysisContext => true,
+        GenericInstanceTypeAnalysisContext generic => generic.GenericArguments.Any(HasGenericParameters),
+        _ => false,
+    };
     
     /// <summary>
     /// Managed type of the value an ISIL operand produces, used to bridge the slots the type analysis

@@ -163,6 +163,61 @@ public class IlGeneratorTests
         Assert.That(il.Any(i => i.OpCode == CilOpCodes.Ldstr && Equals(i.Operand, "ok")), Is.True, "string equality comparison must still emit ldstr");
     }
 
+    [Test]
+    public void IntegerStoredInFloat_IsReadAsItsBits()
+    {
+        var appContext = Cpp2IlApi.CurrentAppContext!;
+        var (caller, callerDef, _) = CreateCallerMethod(appContext, "StoreOne");
+
+        var one = new LocalVariable("one", new Register(null, "one"), appContext.SystemTypes.SystemSingleType);
+        var two = new LocalVariable("two", new Register(null, "two"), appContext.SystemTypes.SystemSingleType);
+
+        caller.ControlFlowGraph = new ISILControlFlowGraph(new List<Instruction>
+        {
+            new(0, OpCode.Move, one, Imm(0x3F800000)),
+            new(1, OpCode.Move, two, Imm(2)),
+            new(2, OpCode.Return),
+        });
+        caller.Locals = [one, two];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        IlGenerator.GenerateIl(caller, callerDef);
+        var constants = callerDef.CilMethodBody!.Instructions.Where(i => i.OpCode == CilOpCodes.Ldc_R4).Select(i => (float)i.Operand!);
+
+        Assert.That(constants, Is.EqualTo(new[] { 1f, 2f }));
+    }
+
+    [Test]
+    public void ZeroStoredInStruct_ClearsIt()
+    {
+        var appContext = Cpp2IlApi.CurrentAppContext!;
+        var (caller, callerDef, module) = CreateCallerMethod(appContext, "ClearStruct");
+
+        var dateTime = appContext.AllTypes.First(t => t.FullName == "System.DateTime");
+        var dateTimeDef = new TypeDefinition("System", "DateTime", TypeAttributes.Public,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+        module.TopLevelTypes.Add(dateTimeDef);
+        dateTime.PutExtraData("AsmResolverType", dateTimeDef);
+
+        var time = new LocalVariable("time", new Register(null, "time"), dateTime);
+
+        caller.ControlFlowGraph = new ISILControlFlowGraph(new List<Instruction>
+        {
+            new(0, OpCode.Move, time, Imm(0)),
+            new(1, OpCode.Return),
+        });
+        caller.Locals = [time];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        IlGenerator.GenerateIl(caller, callerDef);
+        var il = callerDef.CilMethodBody!.Instructions;
+
+        Assert.That(il.Any(i => i.OpCode == CilOpCodes.Initobj), Is.True);
+        Assert.That(il.Any(i => i.OpCode == CilOpCodes.Ldc_I4_0 || i.OpCode == CilOpCodes.Ldc_I4), Is.False);
+    }
+
     private static (InjectedMethodAnalysisContext Caller, MethodDefinition MethodDef, ModuleDefinition Module) CreateCallerMethod(
         ApplicationAnalysisContext appContext, string name)
     {
